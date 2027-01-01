@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::boxes::{HBox, HItem, LeaderKind, Scaled, VBox, VItem};
 use crate::fonts::{FontCatalog, FontId};
 use crate::layout::{Document, MARGIN, Page};
-use rutex_xdv::{Item, Rule, TextRun};
+use rutex_xdv::{Item, Rule, Special, TextRun};
 
 pub use rutex_xdv::Error;
 
@@ -239,6 +239,16 @@ fn collect_hbox(
             }
             HItem::Adjustment(_) => {}
             HItem::Penalty(_) => {}
+            HItem::Whatsit(whatsit) => {
+                if let crate::boxes::Whatsit::Special(bytes) = whatsit.as_ref() {
+                    run.flush(items, fonts, baseline, page_height)?;
+                    items.push(Item::Special(Special {
+                        x: dimension(x)?,
+                        y: dimension(page_height - baseline)?,
+                        bytes: bytes.clone(),
+                    }));
+                }
+            }
             HItem::Discretionary(_) => {
                 debug_assert!(false, "line breaking must materialize discretionary nodes");
             }
@@ -343,6 +353,15 @@ fn collect_vbox_items(
                 top = top - glue.width;
             }
             VItem::Penalty(_) | VItem::Mark { .. } => {}
+            VItem::Whatsit(whatsit) => {
+                if let crate::boxes::Whatsit::Special(bytes) = whatsit.as_ref() {
+                    items.push(Item::Special(Special {
+                        x: dimension(x)?,
+                        y: dimension(page_height - top)?,
+                        bytes: bytes.clone(),
+                    }));
+                }
+            }
         }
     }
     Ok(top)

@@ -5,6 +5,8 @@ use crate::Position;
 pub enum DiagnosticLevel {
     /// User-visible message such as `\message`.
     Message,
+    /// Entry written only to the engine transcript.
+    Log,
     /// Non-fatal warning.
     Warning,
     /// Error diagnostic.
@@ -48,6 +50,11 @@ impl DiagnosticSink {
     /// Records a user message.
     pub fn message(&mut self, position: Position, message: impl Into<String>) {
         self.push(DiagnosticLevel::Message, position, message);
+    }
+
+    /// Records a transcript-only log entry.
+    pub fn log(&mut self, position: Position, message: impl Into<String>) {
+        self.push(DiagnosticLevel::Log, position, message);
     }
 
     /// Records a warning.

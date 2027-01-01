@@ -22,6 +22,8 @@ const Z_1: u8 = 167;
 const FONT_NUMBER_BASE: u8 = 171;
 const FNT_1: u8 = 235;
 const XXX_1: u8 = 239;
+const XXX_2: u8 = 240;
+const XXX_3: u8 = 241;
 const FONT_DEF_1: u8 = 243;
 const POST: u8 = 248;
 const POST_POST: u8 = 249;
@@ -62,6 +64,19 @@ pub enum Item {
     Text(TextRun),
     /// A filled rectangle.
     Rule(Rule),
+    /// A positioned driver special instruction.
+    Special(Special),
+}
+
+/// A driver-specific special instruction emitted at a page position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Special {
+    /// Left edge in scaled points from the page's left edge.
+    pub x: i32,
+    /// Reference position in scaled points below the page's top edge.
+    pub y: i32,
+    /// Raw special payload bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// A same-font glyph sequence starting at one baseline origin.
@@ -248,6 +263,16 @@ pub fn write_xdv_with_magnification(
                             .saturating_add(rule.height),
                     );
                 }
+                Item::Special(special) => {
+                    movement.move_to(
+                        &mut output,
+                        special.x.saturating_sub(DVI_ORIGIN_OFFSET),
+                        special.y.saturating_sub(DVI_ORIGIN_OFFSET),
+                    )?;
+                    write_special(&mut output, &special.bytes);
+                    max_h = max_h.max(special.x.saturating_sub(DVI_ORIGIN_OFFSET));
+                    max_v = max_v.max(special.y.saturating_sub(DVI_ORIGIN_OFFSET));
+                }
             }
         }
         output.push(EOP);
@@ -286,6 +311,27 @@ fn write_preamble(output: &mut Vec<u8>, magnification: u32) {
     write_u32(output, magnification);
     output.push(COMMENT.len() as u8);
     output.extend_from_slice(COMMENT);
+}
+
+fn write_special(output: &mut Vec<u8>, bytes: &[u8]) {
+    match bytes.len() {
+        length if length <= usize::from(u8::MAX) => {
+            output.push(XXX_1);
+            output.push(length as u8);
+        }
+        length if length <= usize::from(u16::MAX) => {
+            output.push(XXX_2);
+            output.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length if length <= 0x00ff_ffff => {
+            output.push(XXX_3);
+            output.push((length >> 16) as u8);
+            output.push((length >> 8) as u8);
+            output.push(length as u8);
+        }
+        _ => return,
+    }
+    output.extend_from_slice(bytes);
 }
 
 fn write_page_size(output: &mut Vec<u8>, width: i32, height: i32) {
@@ -717,6 +763,29 @@ mod tests {
                 width: -1,
                 height: 1
             })
+        );
+    }
+
+    #[test]
+    fn serializes_short_and_long_special_payloads() {
+        let mut document = sample_document();
+        document.pages[0].items = vec![
+            Item::Special(Special {
+                x: DVI_ORIGIN_OFFSET,
+                y: DVI_ORIGIN_OFFSET,
+                bytes: b"short".to_vec(),
+            }),
+            Item::Special(Special {
+                x: DVI_ORIGIN_OFFSET,
+                y: DVI_ORIGIN_OFFSET,
+                bytes: vec![b'x'; 300],
+            }),
+        ];
+        let xdv = write_xdv(&document).unwrap();
+        assert!(xdv.windows(7).any(|window| window == b"\xef\x05short"));
+        assert!(
+            xdv.windows(5)
+                .any(|window| window == [XXX_2, 0x01, 0x2c, b'x', b'x'])
         );
     }
 }

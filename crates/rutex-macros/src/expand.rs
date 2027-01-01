@@ -4,11 +4,14 @@
 //! and pending-token limits that protect against recursive inputs.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rutex_core::{BoxKind, BoxNode, DiagnosticSink, LeaderKind, Mode, ModeStack, Node, NodeList};
+use rutex_core::{
+    BoxKind, BoxNode, DiagnosticSink, LeaderKind, Mode, ModeStack, Node, NodeList, Whatsit,
+};
 
 use crate::error::{Error, Position, Result};
 use crate::hyphenation::normalize_exception;
@@ -70,6 +73,7 @@ const EXTRA_INTEGER_NAMES: &[(&str, i32)] = &[
     ("holdinginserts", 0),
     ("spacefactor", 1000),
     ("hangafter", 1),
+    ("interactionmode", 0),
 ];
 
 const EXTRA_DIMEN_NAMES: &[&str] = &[
@@ -86,6 +90,7 @@ const EXTRA_DIMEN_NAMES: &[&str] = &[
     "hoffset",
     "voffset",
     "hangindent",
+    "mathsurround",
     "predisplaysize",
     "prevdepth",
     "pagegoal",
@@ -438,10 +443,12 @@ enum TokenParameter {
     EveryVBox,
     EveryMath,
     EveryDisplay,
+    EveryCr,
+    ErrHelp,
 }
 
 impl TokenParameter {
-    const COUNT: usize = 6;
+    const COUNT: usize = 8;
 
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -451,6 +458,8 @@ impl TokenParameter {
             "everyvbox" => Self::EveryVBox,
             "everymath" => Self::EveryMath,
             "everydisplay" => Self::EveryDisplay,
+            "everycr" => Self::EveryCr,
+            "errhelp" => Self::ErrHelp,
             _ => return None,
         })
     }
@@ -524,6 +533,16 @@ pub trait LayoutQueryProvider {
     fn tokens(&self, name: &str) -> std::result::Result<Option<Vec<Token>>, String> {
         let _ = name;
         Ok(None)
+    }
+
+    /// Returns the job name exposed by `\jobname`.
+    fn jobname(&self) -> String {
+        "texput".to_owned()
+    }
+
+    /// Removes file whatsit requests emitted by completed shipouts.
+    fn take_whatsits(&self) -> std::result::Result<Vec<Whatsit>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -624,6 +643,8 @@ pub struct MathEvent {
     pub fonts: Box<MathFontTable>,
     /// Named math spacing values at the opening of the formula.
     pub spacing: MathSpacing,
+    /// Horizontal kern inserted on each side of an inline formula.
+    pub surround: Scaled,
     /// Optional equation number following `\eqno` or `\leqno`.
     pub equation_number: Option<EquationNumber>,
 }
@@ -790,6 +811,51 @@ pub struct GlueEvent {
     pub vertical: bool,
 }
 
+/// Axis of an alignment built by `\halign` or `\valign`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignmentAxis {
+    /// Horizontal alignment; entries are packed into rows.
+    Horizontal,
+    /// Vertical alignment; entries are packed into columns.
+    Vertical,
+}
+
+/// One logical alignment entry, possibly spanning several columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignmentCell {
+    /// Zero-based first column or row occupied by the entry.
+    pub column: usize,
+    /// Number of preamble columns consumed by the entry.
+    pub span: usize,
+    /// Materialized per-column pieces joined without intervening tabskip glue.
+    pub segments: Vec<BoxNode>,
+}
+
+/// One row or column of a completed alignment, or inter-row material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlignmentEntry {
+    /// A row of materialized cells.
+    Row {
+        /// Cells in column order.
+        cells: Vec<AlignmentCell>,
+    },
+    /// Material supplied by `\noalign` between consecutive rows.
+    NoAlign(BoxNode),
+}
+
+/// A completed alignment ready for column or row fitting in the layout stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignmentEvent {
+    /// Horizontal or vertical alignment direction.
+    pub axis: AlignmentAxis,
+    /// Tabskip glue boundaries, including leading and trailing glue.
+    pub tabskips: Vec<OrderedGlue>,
+    /// Rows, columns, and interspersed `\noalign` material.
+    pub entries: Vec<AlignmentEntry>,
+    /// Optional outer size constraint written as `to` or `spread`.
+    pub size: Option<BoxSize>,
+}
+
 /// A semantic item emitted for paragraph layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -856,6 +922,10 @@ pub enum Event {
     },
     /// Explicit horizontal or vertical glue.
     Glue(Box<GlueEvent>),
+    /// Completed alignment material whose entries need dimension fitting.
+    Alignment(Box<AlignmentEvent>),
+    /// A non-printing output instruction inserted into the current list.
+    Whatsit(Box<Whatsit>),
     /// Break cost in the current horizontal or vertical list.
     Penalty {
         /// Penalty value; values at or below -10000 force a break.
@@ -1090,6 +1160,10 @@ pub enum Event {
     SetDefaultHyphenChar(Option<u8>),
     /// Sets the default skew character used by fonts without an override.
     SetDefaultSkewChar(Option<u8>),
+    /// Sets the break penalty after binary operators in math formulas.
+    SetBinOpPenalty(i32),
+    /// Sets the break penalty after relations in math formulas.
+    SetRelPenalty(i32),
     /// Overrides one fontdimen value for a specific font instance.
     SetFontDimen {
         /// Font instance whose parameter changes.
@@ -1187,6 +1261,7 @@ struct MathState {
     formula: Option<rutex_math::MathList>,
     equation_side: Option<EquationSide>,
     initial_spacing: MathSpacing,
+    surround: Scaled,
     global_mu_updates: Vec<(MuSkipKind, MuGlue)>,
 }
 
@@ -1242,6 +1317,8 @@ struct FractionState {
     numerator: rutex_math::MathList,
     bar: bool,
     thickness_sp: Option<i64>,
+    left_delimiter: Option<rutex_math::Delimiter>,
+    right_delimiter: Option<rutex_math::Delimiter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1384,7 +1461,7 @@ impl LastNode {
             Node::Mark { .. } => Self::Other(4),
             Node::Insert { .. } => Self::Other(3),
             Node::Adjustment(_) => Self::Other(5),
-            Node::Special(_) => Self::Other(8),
+            Node::Special(_) | Node::Whatsit(_) => Self::Other(8),
         }
     }
 
@@ -1523,6 +1600,9 @@ struct ExpansionState {
     font_metrics: Option<Box<dyn FontMetricProvider>>,
     layout_queries: Option<Box<dyn LayoutQueryProvider>>,
     in_output_routine: bool,
+    input_streams: [Option<BufReader<File>>; 16],
+    input_eof: [bool; 16],
+    output_streams: [Option<BufWriter<File>>; 16],
 }
 
 impl ExpansionState {
@@ -1608,6 +1688,9 @@ impl ExpansionState {
             font_metrics,
             layout_queries,
             in_output_routine: false,
+            input_streams: std::array::from_fn(|_| None),
+            input_eof: [true; 16],
+            output_streams: std::array::from_fn(|_| None),
         }
     }
 
@@ -1635,6 +1718,158 @@ impl ExpansionState {
                     position,
                 )
             })
+    }
+
+    fn jobname(&self) -> String {
+        self.layout_queries
+            .as_ref()
+            .map_or_else(|| "texput".to_owned(), |provider| provider.jobname())
+    }
+
+    fn open_input_stream(
+        &mut self,
+        index: usize,
+        name: &str,
+        base_dir: Option<PathBuf>,
+        diagnostics: &mut DiagnosticSink,
+        position: Position,
+    ) {
+        let path = resolve_io_path(name, base_dir);
+        match File::open(&path) {
+            Ok(file) => {
+                self.input_streams[index] = Some(BufReader::new(file));
+                self.input_eof[index] = false;
+            }
+            Err(error) => {
+                self.input_streams[index] = None;
+                self.input_eof[index] = true;
+                diagnostics.warning(
+                    position,
+                    format!("cannot open input file {}: {error}", path.display()),
+                );
+            }
+        }
+    }
+
+    fn open_output_stream(&mut self, index: usize, path: &str, position: Position) -> Result<()> {
+        if self.output_streams[index].is_some() {
+            return Err(Error::at(
+                format!("output stream {} is already open", index),
+                position,
+            ));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                Error::at(format!("cannot open output file {path}: {error}"), position)
+            })?;
+        self.output_streams[index] = Some(BufWriter::new(file));
+        Ok(())
+    }
+
+    fn write_output_stream(
+        &mut self,
+        stream: i8,
+        bytes: &[u8],
+        diagnostics: &mut DiagnosticSink,
+        position: Position,
+    ) -> Result<()> {
+        let text = String::from_utf8_lossy(bytes);
+        match stream {
+            -1 | 17 => {
+                diagnostics.log(position, text.into_owned());
+                Ok(())
+            }
+            16 => {
+                diagnostics.message(position, text.into_owned());
+                Ok(())
+            }
+            0..=15 => {
+                let writer = self.output_streams[usize::from(stream as u8)]
+                    .as_mut()
+                    .ok_or_else(|| {
+                        Error::at(format!("output stream {stream} is not open"), position)
+                    })?;
+                writer.write_all(bytes).map_err(|error| {
+                    Error::at(
+                        format!("cannot write output stream {stream}: {error}"),
+                        position,
+                    )
+                })?;
+                writer.write_all(b"\n").map_err(|error| {
+                    Error::at(
+                        format!("cannot write output stream {stream}: {error}"),
+                        position,
+                    )
+                })?;
+                writer.flush().map_err(|error| {
+                    Error::at(
+                        format!("cannot flush output stream {stream}: {error}"),
+                        position,
+                    )
+                })?;
+                Ok(())
+            }
+            _ => Err(Error::at(
+                format!("invalid write stream {stream}"),
+                position,
+            )),
+        }
+    }
+
+    fn close_output_stream(&mut self, stream: i8, position: Position) -> Result<()> {
+        let index = usize::try_from(stream)
+            .ok()
+            .filter(|index| *index < self.output_streams.len())
+            .ok_or_else(|| Error::at(format!("invalid output stream {stream}"), position))?;
+        let mut writer = self.output_streams[index]
+            .take()
+            .ok_or_else(|| Error::at(format!("output stream {stream} is not open"), position))?;
+        writer.flush().map_err(|error| {
+            Error::at(
+                format!("cannot flush output stream {stream}: {error}"),
+                position,
+            )
+        })
+    }
+
+    fn apply_whatsit(
+        &mut self,
+        whatsit: &Whatsit,
+        diagnostics: &mut DiagnosticSink,
+        position: Position,
+    ) -> Result<()> {
+        match whatsit {
+            Whatsit::Special(_) => Ok(()),
+            Whatsit::OpenOut { stream, path } => {
+                if !(0..=15).contains(stream) {
+                    return Err(Error::at(
+                        format!("invalid output stream {stream}"),
+                        position,
+                    ));
+                }
+                self.open_output_stream(usize::from(*stream as u8), path, position)
+            }
+            Whatsit::Write { stream, bytes } => {
+                self.write_output_stream(*stream, bytes, diagnostics, position)
+            }
+            Whatsit::CloseOut { stream } => self.close_output_stream(*stream, position),
+        }
+    }
+
+    fn drain_shipped_whatsits(&mut self, diagnostics: &mut DiagnosticSink) -> Result<()> {
+        let whatsits = self
+            .layout_queries
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |provider| provider.take_whatsits())
+            .map_err(|message| Error::at(message, Position::default()))?;
+        for whatsit in whatsits {
+            self.apply_whatsit(&whatsit, diagnostics, Position::default())?;
+        }
+        Ok(())
     }
 
     fn query_integer(&mut self, name: &str, position: Position) -> Result<Option<i32>> {
@@ -2139,6 +2374,20 @@ impl ExpansionSession {
             diagnostics,
         )
     }
+
+    /// Executes output-time file operations retained in shipped pages.
+    #[doc(hidden)]
+    pub fn apply_whatsits(
+        &mut self,
+        whatsits: &[Whatsit],
+        diagnostics: &mut DiagnosticSink,
+    ) -> Result<()> {
+        for whatsit in whatsits {
+            self.state
+                .apply_whatsit(whatsit, diagnostics, Position::default())?;
+        }
+        Ok(())
+    }
 }
 
 /// Expands source while retaining macro state for a later `\output` pass.
@@ -2192,13 +2441,52 @@ pub fn expand_source_in_dir_with_session_and_providers(
 }
 
 fn expand_tokens(
-    mut math_field: bool,
+    math_field: bool,
     mut input: TokenInput<'_>,
     state: &mut ExpansionState,
     expansions: &mut usize,
     sink: &mut dyn FnMut(Event) -> Result<()>,
     diagnostics: &mut DiagnosticSink,
 ) -> Result<()> {
+    expand_tokens_inner(
+        math_field,
+        &mut input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        None,
+        false,
+        None,
+    )
+    .map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AlignmentBoundary {
+    Tab(Position),
+    Span { position: Position, omitted: bool },
+    Row { position: Position, final_row: bool },
+    NoAlign(Position),
+    Close(Token),
+    Stop,
+}
+
+const ALIGNMENT_SUFFIX_SENTINEL: &str = "\0rutex:alignment-suffix";
+const ALIGNMENT_HOOK_SENTINEL: &str = "\0rutex:alignment-hook";
+
+#[allow(clippy::too_many_arguments, clippy::needless_borrow)]
+fn expand_tokens_inner(
+    mut math_field: bool,
+    mut input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    initial_mode: Option<Mode>,
+    stop_at_alignment_boundary: bool,
+    mut cell_suffix: Option<Vec<Token>>,
+) -> Result<Option<AlignmentBoundary>> {
     let mut group_positions = Vec::new();
     let mut global_prefix = false;
     let mut long_prefix = false;
@@ -2213,16 +2501,34 @@ fn expand_tokens(
     let mut pending_leader: Option<LeaderKind> = None;
     let mut suspended_math: Vec<SuspendedMath> = Vec::new();
     let mut modes = ModeStack::new();
-    if math_field {
+    if let Some(mode) = initial_mode {
+        modes.push(mode);
+    } else if math_field {
         modes.push(Mode::RestrictedHorizontal);
     }
     let mut open_boxes: Vec<OpenBox> = Vec::new();
     let mut after_assignment: Option<Token> = None;
     let mut math: Option<MathState> = None;
+    let mut pending_boundary: Option<AlignmentBoundary> = None;
+    let mut cell_omitted = false;
 
     while let Some(mut token) = input.pop_front() {
         state.flush_ready_pages(sink, diagnostics)?;
+        state.drain_shipped_whatsits(diagnostics)?;
         let protected = std::mem::take(&mut token.protected);
+        if stop_at_alignment_boundary
+            && matches!(&token.kind, TokenKind::ControlWord(name) if name == ALIGNMENT_HOOK_SENTINEL)
+        {
+            finish_horizontal_mode(&mut modes, state, sink)?;
+            return Ok(Some(AlignmentBoundary::Stop));
+        }
+        if stop_at_alignment_boundary
+            && matches!(&token.kind, TokenKind::ControlWord(name) if name == ALIGNMENT_SUFFIX_SENTINEL)
+            && let Some(boundary) = pending_boundary.take()
+        {
+            finish_horizontal_mode(&mut modes, state, sink)?;
+            return Ok(Some(boundary));
+        }
         if let TokenKind::ControlWord(name) = &token.kind
             && let Some(Binding::Token(kind)) = state.bindings.get(name)
         {
@@ -2271,10 +2577,63 @@ fn expand_tokens(
             protected_prefix = false;
             immediate_prefix = false;
         }
+        if stop_at_alignment_boundary {
+            let boundary = match &token.kind {
+                TokenKind::Character('&') if token.catcode == 4 => {
+                    Some(AlignmentBoundary::Tab(token.position))
+                }
+                TokenKind::Character('#') if token.catcode == 6 => {
+                    return Err(Error::at(
+                        "alignment template parameter '#' cannot be used as cell content",
+                        token.position,
+                    ));
+                }
+                TokenKind::EndGroup if group_positions.is_empty() => {
+                    Some(AlignmentBoundary::Close(token.clone()))
+                }
+                TokenKind::ControlWord(name) => match effective_binding(name, &state.bindings) {
+                    Binding::Builtin(target) if target == "omit" => {
+                        cell_omitted = true;
+                        None
+                    }
+                    Binding::Builtin(target) if target == "span" => Some(AlignmentBoundary::Span {
+                        position: token.position,
+                        omitted: cell_omitted,
+                    }),
+                    Binding::Builtin(target) if target == "cr" || target == "crcr" => {
+                        Some(AlignmentBoundary::Row {
+                            position: token.position,
+                            final_row: target == "crcr",
+                        })
+                    }
+                    Binding::Builtin(target) if target == "noalign" => {
+                        Some(AlignmentBoundary::NoAlign(token.position))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(boundary) = boundary {
+                if let Some(suffix) = cell_suffix.take() {
+                    let position = token.position;
+                    pending_boundary = Some(boundary);
+                    input.push_front(Token {
+                        kind: TokenKind::ControlWord(ALIGNMENT_SUFFIX_SENTINEL.to_owned()),
+                        position,
+                        catcode: 16,
+                        protected: false,
+                    });
+                    push_tokens_front(&mut input, suffix, position)?;
+                    continue;
+                }
+                finish_horizontal_mode(&mut modes, state, sink)?;
+                return Ok(Some(boundary));
+            }
+        }
         if let TokenKind::Character(character) = token.kind {
             if token.catcode == 4 {
                 return Err(Error::at(
-                    format!("alignment tab '{character}' is not supported yet"),
+                    format!("misplaced alignment tab '{character}'"),
                     token.position,
                 ));
             }
@@ -2375,6 +2734,7 @@ fn expand_tokens(
                     list,
                     fonts: Box::new(fonts),
                     spacing: math_state.initial_spacing,
+                    surround: math_state.surround,
                     equation_number,
                 })))?;
                 for &(kind, value) in &math_state.global_mu_updates {
@@ -2396,6 +2756,8 @@ fn expand_tokens(
                     formula: None,
                     equation_side: None,
                     initial_spacing: state.settings.math_spacing,
+                    surround: extra_dimen_index("mathsurround")
+                        .map_or(Scaled::ZERO, |index| state.extra_dimens[index]),
                     global_mu_updates: Vec::new(),
                 });
                 state.enter_group();
@@ -2717,6 +3079,20 @@ fn expand_tokens(
                     continue;
                 }
                 if let Some(Binding::Macro(definition)) = state.bindings.get(&name) {
+                    if extra_integer_index("tracingmacros")
+                        .is_some_and(|index| state.extra_integers[index] > 0)
+                    {
+                        diagnostics.message(
+                            token.position,
+                            format!(
+                                "\\{name}->{}",
+                                detokenize_tokens(
+                                    &definition.body,
+                                    current_escape_character(state)
+                                )
+                            ),
+                        );
+                    }
                     expand_macro(
                         definition,
                         &mut input,
@@ -2868,6 +3244,18 @@ fn expand_tokens(
                 if primitive_name == "immediate" {
                     immediate_prefix = true;
                     continue;
+                }
+
+                if extra_integer_index("tracingcommands")
+                    .is_some_and(|index| state.extra_integers[index] > 0)
+                {
+                    diagnostics.message(
+                        token.position,
+                        format!(
+                            "{{{}: \\{primitive_name}}}",
+                            format!("{:?}", modes.top()).to_lowercase()
+                        ),
+                    );
                 }
 
                 if primitive_name == "ifcase" {
@@ -3169,6 +3557,38 @@ fn expand_tokens(
                     continue;
                 }
 
+                if matches!(
+                    primitive_name.as_str(),
+                    "hskip" | "hfil" | "hfill" | "hfilneg" | "hss"
+                ) && let Some(math_state) = math.as_mut()
+                {
+                    let frame = math_state.frames.last().expect("math frame exists");
+                    if frame.pending_script.is_some()
+                        || frame.pending_wrapper.is_some()
+                        || frame.pending_class.is_some()
+                    {
+                        return Err(Error::at(
+                            "math command is missing its argument",
+                            token.position,
+                        ));
+                    }
+                    let glue = scan_horizontal_glue(
+                        &primitive_name,
+                        &mut input,
+                        state,
+                        expansions,
+                        token.position,
+                    )?;
+                    math_state
+                        .frames
+                        .last_mut()
+                        .expect("math frame exists")
+                        .list
+                        .nodes
+                        .push(rutex_math::MathNode::HorizontalGlue(glue));
+                    continue;
+                }
+
                 if primitive_name == "mathchoice" {
                     let Some(math_state) = math.as_ref() else {
                         return Err(Error::at(
@@ -3304,6 +3724,16 @@ fn expand_tokens(
                     continue;
                 }
 
+                if primitive_name == "noboundary" {
+                    if math.is_none() {
+                        return Err(Error::at(
+                            "\\noboundary is only allowed inside math mode",
+                            token.position,
+                        ));
+                    }
+                    continue;
+                }
+
                 if let Some(style) = math_style_from_name(&primitive_name) {
                     let Some(math_state) = math.as_mut() else {
                         return Err(Error::at(
@@ -3367,8 +3797,15 @@ fn expand_tokens(
                     continue;
                 }
 
-                if matches!(primitive_name.as_str(), "over" | "atop" | "above")
-                    && let Some(math_state) = math.as_mut()
+                if matches!(
+                    primitive_name.as_str(),
+                    "over"
+                        | "atop"
+                        | "above"
+                        | "overwithdelims"
+                        | "atopwithdelims"
+                        | "abovewithdelims"
+                ) && let Some(math_state) = math.as_mut()
                 {
                     let frame = math_state.frames.last_mut().expect("math frame exists");
                     if frame.fraction.is_some() {
@@ -3392,20 +3829,38 @@ fn expand_tokens(
                             token.position,
                         ));
                     }
-                    let thickness_sp = if primitive_name == "above" {
-                        skip_spaces(&mut input);
-                        Some(
-                            scan_dimension(&mut input, state, expansions, "above", token.position)?
-                                .raw(),
+                    let with_delimiters = primitive_name.ends_with("withdelims");
+                    let (left_delimiter, right_delimiter) = if with_delimiters {
+                        (
+                            scan_math_delimiter(&mut input, state, expansions, token.position)?,
+                            scan_math_delimiter(&mut input, state, expansions, token.position)?,
                         )
                     } else {
-                        None
+                        (None, None)
                     };
+                    let thickness_sp =
+                        if matches!(primitive_name.as_str(), "above" | "abovewithdelims") {
+                            skip_spaces(&mut input);
+                            Some(
+                                scan_dimension(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    "above",
+                                    token.position,
+                                )?
+                                .raw(),
+                            )
+                        } else {
+                            None
+                        };
                     let numerator = std::mem::take(&mut frame.list);
                     frame.fraction = Some(FractionState {
                         numerator,
-                        bar: primitive_name != "atop",
+                        bar: !primitive_name.starts_with("atop"),
                         thickness_sp,
+                        left_delimiter,
+                        right_delimiter,
                     });
                     continue;
                 }
@@ -3491,6 +3946,32 @@ fn expand_tokens(
                     continue;
                 }
 
+                if math.is_some() && matches!(primitive_name.as_str(), "halign" | "valign") {
+                    let mut outer = math.take().expect("math mode is active");
+                    let boxed = expand_math_alignment(
+                        primitive_name == "halign",
+                        &mut input,
+                        state,
+                        expansions,
+                        sink,
+                        diagnostics,
+                        token.position,
+                    )?;
+                    outer
+                        .frames
+                        .last_mut()
+                        .expect("root math frame exists")
+                        .list
+                        .nodes
+                        .push(rutex_math::MathNode::Box {
+                            boxed,
+                            class: rutex_math::AtomClass::Ord,
+                            vertical_center: false,
+                        });
+                    math = Some(outer);
+                    continue;
+                }
+
                 if math.is_some()
                     && TokenParameter::from_name(&primitive_name).is_none()
                     && !matches!(
@@ -3509,6 +3990,25 @@ fn expand_tokens(
                             | "scriptscriptfont"
                             | "muskip"
                             | "muskipdef"
+                            | "mathsurround"
+                            | "binoppenalty"
+                            | "relpenalty"
+                            | "afterassignment"
+                            | "advance"
+                            | "multiply"
+                            | "divide"
+                            | "dimen"
+                            | "skip"
+                            | "count"
+                            | "toks"
+                            | "tabskip"
+                            | "countdef"
+                            | "dimendef"
+                            | "skipdef"
+                            | "toksdef"
+                            | "wd"
+                            | "ht"
+                            | "dp"
                             | "begingroup"
                             | "endgroup"
                             | "ignorespaces"
@@ -4150,8 +4650,24 @@ fn expand_tokens(
                             token.position,
                         )?;
                         let message = render_message(&tokens, state);
-                        diagnostics.error(token.position, message.clone());
-                        return Err(Error::at(message, token.position));
+                        let help = state.token_parameters[TokenParameter::ErrHelp as usize]
+                            .as_ref()
+                            .filter(|tokens| !tokens.is_empty())
+                            .map(|tokens| {
+                                detokenize_tokens(tokens, current_escape_character(state))
+                            });
+                        diagnostics.error(
+                            token.position,
+                            help.as_ref().map_or_else(
+                                || message.clone(),
+                                |help| format!("{message}\nhelp: {help}"),
+                            ),
+                        );
+                        let error = Error::at(message, token.position);
+                        return Err(match help {
+                            Some(help) => error.with_help(help),
+                            None => error,
+                        });
                     }
                     "patterns" => {
                         let patterns = parse_patterns(&mut input, token.position)?;
@@ -4181,11 +4697,198 @@ fn expand_tokens(
                         })?;
                         input.push_source(source, path.parent().map(Path::to_path_buf));
                     }
+                    "endinput" => {
+                        input.end_current_source();
+                    }
+                    "openin" => {
+                        let stream =
+                            scan_integer(&mut input, state, expansions, "openin", token.position)?;
+                        let index = usize::try_from(stream)
+                            .ok()
+                            .filter(|index| *index < 16)
+                            .ok_or_else(|| {
+                                Error::at(
+                                    "\\openin file number must be between 0 and 15",
+                                    token.position,
+                                )
+                            })?;
+                        let name = read_io_filename(
+                            &mut input,
+                            state,
+                            expansions,
+                            "openin",
+                            token.position,
+                        )?;
+                        let base_dir = input.current_base_dir();
+                        state.open_input_stream(
+                            index,
+                            &name,
+                            base_dir,
+                            diagnostics,
+                            token.position,
+                        );
+                    }
+                    "closein" => {
+                        let stream =
+                            scan_integer(&mut input, state, expansions, "closein", token.position)?;
+                        let index = usize::try_from(stream)
+                            .ok()
+                            .filter(|index| *index < 16)
+                            .ok_or_else(|| {
+                                Error::at(
+                                    "\\closein file number must be between 0 and 15",
+                                    token.position,
+                                )
+                            })?;
+                        state.input_streams[index] = None;
+                        state.input_eof[index] = true;
+                    }
+                    "read" => {
+                        let stream =
+                            scan_integer(&mut input, state, expansions, "read", token.position)?;
+                        let index = usize::try_from(stream)
+                            .ok()
+                            .filter(|index| *index < 16)
+                            .ok_or_else(|| {
+                                Error::at(
+                                    "\\read file number must be between 0 and 15",
+                                    token.position,
+                                )
+                            })?;
+                        let target =
+                            read_stream_target(&mut input, state, expansions, token.position)?;
+                        let line = if let Some(reader) = state.input_streams[index].as_mut() {
+                            let mut line = String::new();
+                            let count = reader.read_line(&mut line).map_err(|error| {
+                                Error::at(
+                                    format!("cannot read input stream {stream}: {error}"),
+                                    token.position,
+                                )
+                            })?;
+                            if count == 0 {
+                                state.input_eof[index] = true;
+                                None
+                            } else {
+                                while line.ends_with(['\n', '\r']) {
+                                    line.pop();
+                                }
+                                Some(line)
+                            }
+                        } else {
+                            None
+                        };
+                        let tokens = match line {
+                            Some(line) => input.tokenize_line(&line)?,
+                            None => input.tokenize_line("")?,
+                        };
+                        let definition = Macro {
+                            leading: Vec::new(),
+                            parameters: Vec::new(),
+                            body: tokens,
+                            long: false,
+                            outer: false,
+                            protected: false,
+                        };
+                        bind_control_sequence(
+                            &mut state.bindings,
+                            &mut state.groups,
+                            target,
+                            Binding::Macro(definition),
+                            global,
+                        );
+                    }
+                    "openout" => {
+                        let stream =
+                            scan_integer(&mut input, state, expansions, "openout", token.position)?;
+                        let index = usize::try_from(stream)
+                            .ok()
+                            .filter(|index| *index < 16)
+                            .ok_or_else(|| {
+                                Error::at(
+                                    "\\openout file number must be between 0 and 15",
+                                    token.position,
+                                )
+                            })?;
+                        let name = read_io_filename(
+                            &mut input,
+                            state,
+                            expansions,
+                            "openout",
+                            token.position,
+                        )?;
+                        let path = resolve_io_path(&name, input.current_base_dir())
+                            .to_string_lossy()
+                            .into_owned();
+                        if immediate {
+                            state.open_output_stream(index, &path, token.position)?;
+                        } else {
+                            sink(Event::Whatsit(Box::new(Whatsit::OpenOut {
+                                stream: i8::try_from(index).expect("validated stream"),
+                                path,
+                            })))?;
+                        }
+                    }
+                    "closeout" => {
+                        let stream = scan_integer(
+                            &mut input,
+                            state,
+                            expansions,
+                            "closeout",
+                            token.position,
+                        )?;
+                        let stream = i8::try_from(stream)
+                            .ok()
+                            .filter(|stream| (0..=15).contains(stream))
+                            .ok_or_else(|| {
+                                Error::at(
+                                    "\\closeout file number must be between 0 and 15",
+                                    token.position,
+                                )
+                            })?;
+                        if immediate {
+                            state.close_output_stream(stream, token.position)?;
+                        } else {
+                            sink(Event::Whatsit(Box::new(Whatsit::CloseOut { stream })))?;
+                        }
+                    }
                     "write" => {
-                        let _ = immediate;
-                        let _ =
+                        let stream =
                             scan_integer(&mut input, state, expansions, "write", token.position)?;
-                        let _ = read_balanced_tokens(&mut input, token.position, "write")?;
+                        let stream = i8::try_from(stream)
+                            .ok()
+                            .filter(|stream| *stream == -1 || (0..=17).contains(stream))
+                            .ok_or_else(|| {
+                                Error::at("\\write stream must be -1, 0 through 17", token.position)
+                            })?;
+                        let tokens =
+                            scan_message(&mut input, state, expansions, "write", token.position)?;
+                        let bytes = render_message(&tokens, state).into_bytes();
+                        if immediate {
+                            state.write_output_stream(
+                                stream,
+                                &bytes,
+                                diagnostics,
+                                token.position,
+                            )?;
+                        } else {
+                            sink(Event::Whatsit(Box::new(Whatsit::Write { stream, bytes })))?;
+                        }
+                    }
+                    "special" => {
+                        let tokens =
+                            scan_message(&mut input, state, expansions, "special", token.position)?;
+                        let bytes = render_message(&tokens, state).into_bytes();
+                        sink(Event::Whatsit(Box::new(Whatsit::Special(bytes))))?;
+                    }
+                    "show" => {
+                        skip_spaces(&mut input);
+                        let shown = input.pop_front().ok_or_else(|| {
+                            Error::at("\\show requires a following token", token.position)
+                        })?;
+                        let escape = current_escape_character(state);
+                        let name = stringify_token(&shown, escape);
+                        let meaning = meaning_of_token(&shown, &state.bindings, escape);
+                        diagnostics.message(token.position, format!("> {name}={meaning}"));
                     }
                     "endcsname" => {
                         return Err(Error::at(
@@ -4383,6 +5086,53 @@ fn expand_tokens(
                             sink,
                             token.position,
                         )?;
+                    }
+                    "halign" | "valign" => {
+                        let horizontal = primitive_name == "halign";
+                        let size = parse_box_size(
+                            &mut input,
+                            state,
+                            expansions,
+                            &primitive_name,
+                            token.position,
+                        )?;
+                        skip_scanned_spaces(&mut input, state, expansions, token.position)?;
+                        expand_front(&mut input, state, expansions, token.position)?;
+                        let opening = input.pop_front().ok_or_else(|| {
+                            Error::at(
+                                format!("\\{primitive_name} requires an alignment preamble"),
+                                token.position,
+                            )
+                        })?;
+                        if opening.kind != TokenKind::BeginGroup {
+                            return Err(Error::at(
+                                format!("\\{primitive_name} requires a braced preamble"),
+                                opening.position,
+                            ));
+                        }
+                        group_positions.push((opening.position, false));
+                        state.enter_group();
+                        input.enter_group();
+                        sink(Event::BeginGroup)?;
+                        let trailing_group_brace = expand_alignment_body(
+                            horizontal,
+                            size,
+                            &mut input,
+                            state,
+                            expansions,
+                            sink,
+                            diagnostics,
+                            token.position,
+                        )?;
+                        if let Some(closing) = trailing_group_brace {
+                            input.push_front(closing);
+                        }
+                    }
+                    "cr" | "crcr" | "omit" | "span" | "noalign" => {
+                        return Err(Error::at(
+                            format!("misplaced \\{primitive_name}"),
+                            token.position,
+                        ));
                     }
                     "hbox" | "vbox" | "vtop" => {
                         let kind = match primitive_name.as_str() {
@@ -4869,7 +5619,816 @@ fn expand_tokens(
         ));
     }
 
-    Ok(())
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+struct AlignmentTemplate {
+    prefix: Vec<Token>,
+    suffix: Vec<Token>,
+}
+
+#[derive(Debug)]
+struct CapturedAlignmentCell {
+    column: usize,
+    span: usize,
+    segments: Vec<BoxNode>,
+}
+
+fn trim_template_spaces(mut tokens: Vec<Token>) -> Vec<Token> {
+    let start = tokens
+        .iter()
+        .position(|token| token.kind != TokenKind::Space)
+        .unwrap_or(tokens.len());
+    let end = tokens
+        .iter()
+        .rposition(|token| token.kind != TokenKind::Space)
+        .map_or(start, |index| index + 1);
+    tokens.truncate(end);
+    tokens.drain(..start);
+    tokens
+}
+
+fn split_alignment_template(tokens: Vec<Token>, _position: Position) -> Result<AlignmentTemplate> {
+    let tokens = trim_template_spaces(tokens);
+    let mut marker = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if matches!(token.kind, TokenKind::Character('#') if token.catcode == 6) {
+            if marker.is_some() {
+                return Err(Error::at(
+                    "alignment template contains more than one '#' parameter",
+                    token.position,
+                ));
+            }
+            marker = Some(index);
+        }
+    }
+    match marker {
+        Some(index) => {
+            let prefix = tokens[..index].to_vec();
+            let suffix = tokens[index + 1..].to_vec();
+            Ok(AlignmentTemplate { prefix, suffix })
+        }
+        None => Ok(AlignmentTemplate {
+            prefix: tokens,
+            suffix: Vec::new(),
+        }),
+    }
+}
+
+fn scan_alignment_preamble(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    position: Position,
+) -> Result<(Vec<AlignmentTemplate>, Vec<OrderedGlue>)> {
+    let tabskip_index = extra_glue_index("tabskip").expect("tabskip parameter exists");
+    let mut tabskips = vec![state.extra_glues[tabskip_index]];
+    let mut templates = Vec::new();
+    let mut current = Vec::new();
+    let mut depth = 0_usize;
+    let mut expand_next = false;
+    loop {
+        if input.front().is_none() {
+            return Err(Error::at(
+                "alignment preamble is missing its terminating \\cr",
+                position,
+            ));
+        }
+        if expand_next {
+            expand_front(input, state, expansions, position)?;
+            expand_next = false;
+        }
+        let is_tabskip = matches!(input.front(), Some(Token {
+            kind: TokenKind::ControlWord(name),
+            ..
+        }) if matches!(effective_binding(name, &state.bindings), Binding::Builtin(ref target) if target == "tabskip"));
+        if is_tabskip {
+            input.pop_front();
+            skip_assignment_prefix(input);
+            let glue = scan_glue(input, state, expansions, "tabskip", position)?;
+            write_extra_glue(state, tabskip_index, glue, false);
+            continue;
+        }
+        let is_span = matches!(input.front(), Some(Token {
+            kind: TokenKind::ControlWord(name),
+            ..
+        }) if matches!(effective_binding(name, &state.bindings), Binding::Builtin(ref target) if target == "span"));
+        if is_span && depth == 0 {
+            input.pop_front();
+            expand_next = true;
+            continue;
+        }
+        let token = input.pop_front().expect("alignment preamble token exists");
+        match &token.kind {
+            TokenKind::BeginGroup => {
+                depth += 1;
+                current.push(token);
+            }
+            TokenKind::EndGroup => {
+                if depth == 0 {
+                    return Err(Error::at(
+                        "unexpected closing brace in alignment preamble",
+                        token.position,
+                    ));
+                }
+                depth -= 1;
+                current.push(token);
+            }
+            TokenKind::Character('&') if token.catcode == 4 && depth == 0 => {
+                templates.push(split_alignment_template(
+                    std::mem::take(&mut current),
+                    token.position,
+                )?);
+                tabskips.push(state.extra_glues[tabskip_index]);
+            }
+            TokenKind::ControlWord(name) if depth == 0 => {
+                match effective_binding(name, &state.bindings) {
+                    Binding::Builtin(target) if target == "cr" || target == "crcr" => {
+                        templates.push(split_alignment_template(current, token.position)?);
+                        tabskips.push(state.extra_glues[tabskip_index]);
+                        break;
+                    }
+                    _ => current.push(token),
+                }
+            }
+            _ => current.push(token),
+        }
+    }
+    if depth != 0 {
+        return Err(Error::at("unclosed group in alignment preamble", position));
+    }
+    if templates.is_empty() {
+        return Err(Error::at("alignment preamble has no columns", position));
+    }
+    Ok((templates, tabskips))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_alignment_box(
+    horizontal: bool,
+    prefix: Vec<Token>,
+    suffix: Option<Vec<Token>>,
+    stop_at_boundary: bool,
+    isolate_state: bool,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<(BoxNode, Option<AlignmentBoundary>)> {
+    if isolate_state {
+        state.enter_group();
+        input.enter_group();
+    }
+    sink(Event::BeginGroup)?;
+    let captured = capture_alignment_segment_box(
+        horizontal,
+        prefix,
+        suffix,
+        stop_at_boundary,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        position,
+    );
+    let aftergroup = if isolate_state {
+        let tokens = state.leave_group();
+        input.leave_group();
+        tokens
+    } else {
+        Vec::new()
+    };
+    sink(Event::EndGroup)?;
+    push_tokens_front(input, aftergroup, position)?;
+    captured
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_alignment_segment_box(
+    horizontal: bool,
+    prefix: Vec<Token>,
+    suffix: Option<Vec<Token>>,
+    stop_at_boundary: bool,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<(BoxNode, Option<AlignmentBoundary>)> {
+    let capture = BoxCapture::empty();
+    sink(Event::BeginBox(Box::new(BoxEvent {
+        kind: if horizontal {
+            BoxKind::Horizontal
+        } else {
+            BoxKind::Vertical
+        },
+        size: None,
+        inline: false,
+        position,
+    })))?;
+    sink(Event::CaptureCurrentBox {
+        capture: capture.clone(),
+        register: None,
+        global: false,
+        append: false,
+        insert: None,
+        detached: true,
+    })?;
+    push_tokens_front(input, prefix, position)?;
+    let initial_mode = if horizontal {
+        Mode::RestrictedHorizontal
+    } else {
+        Mode::InternalVertical
+    };
+    let boundary = expand_tokens_inner(
+        false,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        Some(initial_mode),
+        stop_at_boundary,
+        suffix,
+    )?;
+    sink(Event::EndBox)?;
+    let node = capture
+        .node()
+        .ok_or_else(|| Error::at("alignment cell did not materialize a box", position))?;
+    Ok((node, boundary))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_noalign_material(
+    horizontal_alignment: bool,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<BoxNode> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    expand_front(input, state, expansions, position)?;
+    let tokens = read_balanced_tokens(input, position, "noalign")?;
+    input.push_front(Token {
+        kind: TokenKind::ControlWord(ALIGNMENT_HOOK_SENTINEL.to_owned()),
+        position,
+        catcode: 16,
+        protected: false,
+    });
+    let (node, boundary) = capture_alignment_box(
+        !horizontal_alignment,
+        tokens,
+        None,
+        true,
+        true,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        position,
+    )?;
+    if !matches!(boundary, Some(AlignmentBoundary::Stop)) {
+        return Err(Error::at(
+            "\\noalign material contains an alignment delimiter",
+            position,
+        ));
+    }
+    Ok(node)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_empty_alignment_cell(
+    horizontal: bool,
+    omit: bool,
+    template: &AlignmentTemplate,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<BoxNode> {
+    input.push_front(Token {
+        kind: TokenKind::ControlWord(ALIGNMENT_HOOK_SENTINEL.to_owned()),
+        position,
+        catcode: 16,
+        protected: false,
+    });
+    let mut tokens = Vec::new();
+    if !omit {
+        tokens.extend(template.prefix.iter().cloned());
+        tokens.extend(template.suffix.iter().cloned());
+    }
+    let (node, boundary) = capture_alignment_box(
+        horizontal,
+        tokens,
+        None,
+        true,
+        true,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        position,
+    )?;
+    if !matches!(boundary, Some(AlignmentBoundary::Stop)) {
+        return Err(Error::at(
+            "empty alignment entry did not terminate cleanly",
+            position,
+        ));
+    }
+    Ok(node)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_alignment_cell(
+    horizontal: bool,
+    initial_column: usize,
+    templates: &[AlignmentTemplate],
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<(CapturedAlignmentCell, AlignmentBoundary)> {
+    state.enter_group();
+    input.enter_group();
+    sink(Event::BeginGroup)?;
+    let result = parse_alignment_cell_segments(
+        horizontal,
+        initial_column,
+        templates,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        position,
+    );
+    let aftergroup = state.leave_group();
+    input.leave_group();
+    sink(Event::EndGroup)?;
+    if result.is_ok() {
+        push_tokens_front(input, aftergroup, position)?;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_alignment_cell_segments(
+    horizontal: bool,
+    initial_column: usize,
+    templates: &[AlignmentTemplate],
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<(CapturedAlignmentCell, AlignmentBoundary)> {
+    let mut segments = Vec::new();
+    let mut extra_spans = 0_usize;
+    loop {
+        let column = initial_column + extra_spans;
+        let Some(template) = templates.get(column) else {
+            return Err(Error::at(
+                "extra alignment tab in row",
+                input.front().map_or(position, |token| token.position),
+            ));
+        };
+        let mut omit = false;
+        loop {
+            expand_front(input, state, expansions, position)?;
+            match input.front() {
+                Some(token) if token.kind == TokenKind::Space => {
+                    input.pop_front();
+                }
+                Some(Token {
+                    kind: TokenKind::ControlWord(name),
+                    ..
+                }) if matches!(effective_binding(name, &state.bindings), Binding::Builtin(ref target) if target == "omit") =>
+                {
+                    input.pop_front();
+                    omit = true;
+                }
+                _ => break,
+            }
+        }
+        let (prefix, suffix) = if omit {
+            (Vec::new(), Vec::new())
+        } else {
+            (template.prefix.clone(), template.suffix.clone())
+        };
+        let (node, boundary) = capture_alignment_segment_box(
+            horizontal,
+            prefix,
+            Some(suffix),
+            true,
+            input,
+            state,
+            expansions,
+            sink,
+            diagnostics,
+            position,
+        )?;
+        segments.push(node);
+        let Some(boundary) = boundary else {
+            return Err(Error::at(
+                "alignment cell is missing \\cr or closing brace",
+                position,
+            ));
+        };
+        match boundary {
+            AlignmentBoundary::Span { .. } => {
+                extra_spans += 1;
+                if initial_column + extra_spans >= templates.len() {
+                    return Err(Error::at("\\span exceeds the alignment preamble", position));
+                }
+            }
+            other => {
+                return Ok((
+                    CapturedAlignmentCell {
+                        column: initial_column,
+                        span: extra_spans + 1,
+                        segments,
+                    },
+                    other,
+                ));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_alignment_everycr(
+    horizontal: bool,
+    entries: &mut Vec<AlignmentEntry>,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<()> {
+    let tokens = state.token_parameters[TokenParameter::EveryCr as usize]
+        .clone()
+        .unwrap_or_default();
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    input.push_front(Token {
+        kind: TokenKind::ControlWord(ALIGNMENT_HOOK_SENTINEL.to_owned()),
+        position,
+        catcode: 16,
+        protected: false,
+    });
+    push_tokens_front(input, tokens, position)?;
+    loop {
+        let (_, boundary) = capture_alignment_box(
+            !horizontal,
+            Vec::new(),
+            None,
+            true,
+            false,
+            input,
+            state,
+            expansions,
+            sink,
+            diagnostics,
+            position,
+        )?;
+        match boundary {
+            Some(AlignmentBoundary::Stop) => return Ok(()),
+            Some(AlignmentBoundary::NoAlign(noalign_position)) => {
+                let material = capture_noalign_material(
+                    horizontal,
+                    input,
+                    state,
+                    expansions,
+                    sink,
+                    diagnostics,
+                    noalign_position,
+                )?;
+                entries.push(AlignmentEntry::NoAlign(material));
+            }
+            Some(_) => {
+                return Err(Error::at(
+                    "unexpected alignment delimiter in \\everycr",
+                    position,
+                ));
+            }
+            None => {
+                return Err(Error::at("\\everycr tokens ended unexpectedly", position));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_alignment_body(
+    horizontal: bool,
+    size: Option<BoxSize>,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<Option<Token>> {
+    let (templates, tabskips) = scan_alignment_preamble(input, state, expansions, position)?;
+    let mut entries = Vec::new();
+    let mut trailing_group_brace = None;
+    let mut finished = false;
+    while !finished {
+        // Leading `\noalign`, spaces, and empty rows before the next row.
+        loop {
+            expand_front(input, state, expansions, position)?;
+            let Some(front) = input.front() else {
+                finished = true;
+                break;
+            };
+            if front.kind == TokenKind::Space {
+                input.pop_front();
+                continue;
+            }
+            let binding = match &front.kind {
+                TokenKind::ControlWord(name) => effective_binding(name, &state.bindings),
+                TokenKind::EndGroup => {
+                    trailing_group_brace = input.pop_front();
+                    finished = true;
+                    break;
+                }
+                _ => Binding::Undefined,
+            };
+            match binding {
+                Binding::Builtin(target) if target == "noalign" => {
+                    let noalign_position = input.pop_front().expect("front was checked").position;
+                    let material = capture_noalign_material(
+                        horizontal,
+                        input,
+                        state,
+                        expansions,
+                        sink,
+                        diagnostics,
+                        noalign_position,
+                    )?;
+                    entries.push(AlignmentEntry::NoAlign(material));
+                }
+                Binding::Builtin(target) if target == "cr" || target == "crcr" => {
+                    let token = input.pop_front().expect("front was checked");
+                    run_alignment_everycr(
+                        horizontal,
+                        &mut entries,
+                        input,
+                        state,
+                        expansions,
+                        sink,
+                        diagnostics,
+                        token.position,
+                    )?;
+                    if matches!(target.as_str(), "crcr") {
+                        finished = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if finished {
+            break;
+        }
+        let mut cells = Vec::new();
+        let mut column = 0_usize;
+        loop {
+            if column >= templates.len() {
+                return Err(Error::at(
+                    "extra alignment tab in row",
+                    input.front().map_or(position, |token| token.position),
+                ));
+            }
+            let (cell, boundary) = parse_alignment_cell(
+                horizontal,
+                column,
+                &templates,
+                input,
+                state,
+                expansions,
+                sink,
+                diagnostics,
+                position,
+            )?;
+            column += cell.span;
+            cells.push(AlignmentCell {
+                column: cell.column,
+                span: cell.span,
+                segments: cell.segments,
+            });
+            match boundary {
+                AlignmentBoundary::Tab(_) => {
+                    if column >= templates.len() {
+                        return Err(Error::at("extra alignment tab in row", position));
+                    }
+                }
+                AlignmentBoundary::Row {
+                    position: row_position,
+                    final_row,
+                } => {
+                    while column < templates.len() {
+                        let node = capture_empty_alignment_cell(
+                            horizontal,
+                            false,
+                            &templates[column],
+                            input,
+                            state,
+                            expansions,
+                            sink,
+                            diagnostics,
+                            row_position,
+                        )?;
+                        cells.push(AlignmentCell {
+                            column,
+                            span: 1,
+                            segments: vec![node],
+                        });
+                        column += 1;
+                    }
+                    entries.push(AlignmentEntry::Row { cells });
+                    run_alignment_everycr(
+                        horizontal,
+                        &mut entries,
+                        input,
+                        state,
+                        expansions,
+                        sink,
+                        diagnostics,
+                        row_position,
+                    )?;
+                    if final_row {
+                        finished = true;
+                    }
+                    break;
+                }
+                AlignmentBoundary::Close(closing) => {
+                    while column < templates.len() {
+                        let node = capture_empty_alignment_cell(
+                            horizontal,
+                            false,
+                            &templates[column],
+                            input,
+                            state,
+                            expansions,
+                            sink,
+                            diagnostics,
+                            closing.position,
+                        )?;
+                        cells.push(AlignmentCell {
+                            column,
+                            span: 1,
+                            segments: vec![node],
+                        });
+                        column += 1;
+                    }
+                    entries.push(AlignmentEntry::Row { cells });
+                    run_alignment_everycr(
+                        horizontal,
+                        &mut entries,
+                        input,
+                        state,
+                        expansions,
+                        sink,
+                        diagnostics,
+                        closing.position,
+                    )?;
+                    trailing_group_brace = Some(closing);
+                    finished = true;
+                    break;
+                }
+                AlignmentBoundary::NoAlign(noalign_position) => {
+                    return Err(Error::at(
+                        "\\noalign is only allowed between alignment rows",
+                        noalign_position,
+                    ));
+                }
+                AlignmentBoundary::Span { .. } | AlignmentBoundary::Stop => {
+                    unreachable!("span is handled while parsing one logical cell")
+                }
+            }
+        }
+    }
+    sink(Event::Alignment(Box::new(AlignmentEvent {
+        axis: if horizontal {
+            AlignmentAxis::Horizontal
+        } else {
+            AlignmentAxis::Vertical
+        },
+        tabskips,
+        entries,
+        size,
+    })))?;
+    Ok(trailing_group_brace)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_math_alignment(
+    horizontal: bool,
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    position: Position,
+) -> Result<BoxNode> {
+    let command = if horizontal { "halign" } else { "valign" };
+    let size = parse_box_size(input, state, expansions, command, position)?;
+    skip_scanned_spaces(input, state, expansions, position)?;
+    expand_front(input, state, expansions, position)?;
+    let opening = input.pop_front().ok_or_else(|| {
+        Error::at(
+            format!("\\{command} requires an alignment preamble"),
+            position,
+        )
+    })?;
+    if opening.kind != TokenKind::BeginGroup {
+        return Err(Error::at(
+            format!("\\{command} requires a braced preamble"),
+            opening.position,
+        ));
+    }
+
+    let capture = BoxCapture::empty();
+    state.enter_group();
+    input.enter_group();
+    sink(Event::BeginGroup)?;
+    sink(Event::BeginBox(Box::new(BoxEvent {
+        kind: if horizontal {
+            BoxKind::Vertical
+        } else {
+            BoxKind::Horizontal
+        },
+        size: None,
+        inline: false,
+        position,
+    })))?;
+    sink(Event::CaptureCurrentBox {
+        capture: capture.clone(),
+        register: None,
+        global: false,
+        append: false,
+        insert: None,
+        detached: true,
+    })?;
+
+    state.enter_group();
+    input.enter_group();
+    sink(Event::BeginGroup)?;
+    let trailing = expand_alignment_body(
+        horizontal,
+        size,
+        input,
+        state,
+        expansions,
+        sink,
+        diagnostics,
+        position,
+    )?;
+    if trailing.is_none() {
+        let closing = input.pop_front().ok_or_else(|| {
+            Error::at(
+                format!("\\{command} inside math mode requires a closing brace"),
+                position,
+            )
+        })?;
+        if closing.kind != TokenKind::EndGroup {
+            return Err(Error::at(
+                format!("\\{command} inside math mode requires a closing brace"),
+                closing.position,
+            ));
+        }
+    }
+    let after_alignment = state.leave_group();
+    input.leave_group();
+    sink(Event::EndGroup)?;
+
+    sink(Event::EndBox)?;
+    let after_box = state.leave_group();
+    input.leave_group();
+    sink(Event::EndGroup)?;
+    let mut trailing = after_alignment;
+    trailing.extend(after_box);
+    push_tokens_front(input, trailing, position)?;
+    capture
+        .node()
+        .ok_or_else(|| Error::at("math alignment did not materialize a box", position))
 }
 
 fn starts_implicit_paragraph(token: &Token, state: &ExpansionState) -> bool {
@@ -5648,6 +7207,12 @@ fn assign_extra_parameter_command(
                     (value >= 0).then_some(value as u8),
                 ))?;
             }
+            if command == "binoppenalty" {
+                sink(Event::SetBinOpPenalty(value))?;
+            }
+            if command == "relpenalty" {
+                sink(Event::SetRelPenalty(value))?;
+            }
         }
         ExtraParameter::Dimen(index) => {
             let command = EXTRA_DIMEN_NAMES[index];
@@ -5666,6 +7231,12 @@ fn assign_extra_parameter_command(
 }
 
 fn validate_extra_integer(command: &str, value: i32, position: Position) -> Result<()> {
+    if command == "interactionmode" && !(0..=3).contains(&value) {
+        return Err(Error::at(
+            "interactionmode must be between 0 and 3",
+            position,
+        ));
+    }
     if matches!(
         command,
         "newlinechar" | "defaulthyphenchar" | "defaultskewchar"
@@ -6013,6 +7584,8 @@ fn finish_math_frame(frame: &mut MathFrame, position: Position) -> Result<rutex_
             denominator: Box::new(denominator),
             bar: fraction.bar,
             thickness_sp: fraction.thickness_sp,
+            left_delimiter: fraction.left_delimiter,
+            right_delimiter: fraction.right_delimiter,
         });
         Ok(list)
     } else {
@@ -6319,6 +7892,10 @@ fn is_builtin_name(name: &str) -> bool {
             | "over"
             | "atop"
             | "above"
+            | "overwithdelims"
+            | "atopwithdelims"
+            | "abovewithdelims"
+            | "noboundary"
             | "overline"
             | "underline"
             | "radical"
@@ -6414,6 +7991,15 @@ fn is_builtin_name(name: &str) -> bool {
             | "immediate"
             | "write"
             | "input"
+            | "endinput"
+            | "jobname"
+            | "openin"
+            | "closein"
+            | "read"
+            | "openout"
+            | "closeout"
+            | "special"
+            | "show"
             | "begingroup"
             | "endgroup"
             | "ignorespaces"
@@ -6464,6 +8050,13 @@ fn is_builtin_name(name: &str) -> bool {
             | "vsplit"
             | "showlists"
             | "showbox"
+            | "halign"
+            | "valign"
+            | "cr"
+            | "crcr"
+            | "omit"
+            | "span"
+            | "noalign"
             | "wd"
             | "ht"
             | "dp"
@@ -6529,6 +8122,7 @@ fn is_expandable_builtin(name: &str) -> bool {
             | "splitfirstmark"
             | "splitbotmark"
             | "fontname"
+            | "jobname"
             | "unexpanded"
             | "detokenize"
     )
@@ -6634,6 +8228,10 @@ fn expand_builtin(
             let spec = parse_font_operand(input, state, expansions, "fontname", position)?;
             Ok(Expansion::unprotected(literal_tokens(&spec.name, position)))
         }
+        "jobname" => Ok(Expansion::unprotected(literal_tokens(
+            &state.jobname(),
+            position,
+        ))),
         "unexpanded" => {
             let tokens = read_balanced_tokens(input, position, "unexpanded")?;
             Ok(Expansion::protected(tokens))
@@ -6998,6 +8596,88 @@ fn read_input_filename(
     Ok(name)
 }
 
+fn read_io_filename(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    command: &str,
+    position: Position,
+) -> Result<String> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    expand_front(input, state, expansions, position)?;
+    if matches!(input.front(), Some(token) if token.kind == TokenKind::Character('=')) {
+        input.pop_front();
+        skip_scanned_spaces(input, state, expansions, position)?;
+        expand_front(input, state, expansions, position)?;
+    }
+    let tokens = if matches!(input.front(), Some(token) if token.kind == TokenKind::BeginGroup) {
+        let raw = read_balanced_tokens(input, position, command)?;
+        expand_definition_body(raw, state, expansions, state.current_mode, position)?
+    } else {
+        let mut tokens = Vec::new();
+        loop {
+            expand_front(input, state, expansions, position)?;
+            let Some(front) = input.front() else {
+                break;
+            };
+            match &front.kind {
+                TokenKind::Character(_) => {
+                    tokens.push(input.pop_front().expect("front was checked"));
+                }
+                TokenKind::ControlSymbol(_) => {
+                    tokens.push(input.pop_front().expect("front was checked"));
+                }
+                TokenKind::Space | TokenKind::Paragraph => {
+                    input.pop_front();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        tokens
+    };
+    let mut name = String::new();
+    for token in tokens {
+        match token.kind {
+            TokenKind::Character(character) => name.push(character),
+            TokenKind::ControlSymbol(character) => name.push(character),
+            TokenKind::Space => name.push(' '),
+            _ => {
+                return Err(Error::at(
+                    format!("\\{command} filename must expand to characters"),
+                    token.position,
+                ));
+            }
+        }
+    }
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err(Error::at(
+            format!("\\{command} requires a filename"),
+            position,
+        ));
+    }
+    Ok(name)
+}
+
+fn read_stream_target(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    position: Position,
+) -> Result<String> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    if consume_keyword_if_present(input, state, expansions, "to", position)? {
+        skip_scanned_spaces(input, state, expansions, position)?;
+        expand_front(input, state, expansions, position)?;
+    }
+    let target = input
+        .pop_front()
+        .ok_or_else(|| Error::at("\\read requires a target control sequence", position))?;
+    control_target_name(&target)
+        .ok_or_else(|| Error::at("\\read target must be a control sequence", target.position))
+}
+
 fn resolve_input_file(
     name: &str,
     base_dir: Option<PathBuf>,
@@ -7071,6 +8751,17 @@ fn resolve_input_file(
         ),
         position,
     ))
+}
+
+fn resolve_io_path(name: &str, base_dir: Option<PathBuf>) -> PathBuf {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    base_dir
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(path)
 }
 
 fn texmf_roots() -> &'static [PathBuf] {
@@ -9696,6 +11387,12 @@ fn expand_the(
                     position,
                 )));
             }
+            if target == "jobname" {
+                return Ok(Expansion::unprotected(literal_tokens(
+                    &state.jobname(),
+                    position,
+                )));
+            }
             if matches!(target.as_str(), "wd" | "ht" | "dp") {
                 let index = scan_register_index(input, state, expansions, &target, position)?;
                 let value =
@@ -10076,7 +11773,7 @@ fn evaluate_condition(
                     position,
                 ));
             }
-            true
+            state.input_eof[usize::try_from(file).expect("validated stream number")]
         }
         "ifhmode" => mode.is_horizontal(),
         "ifvmode" => mode.is_vertical(),
@@ -11787,6 +13484,8 @@ mod tests {
                 | Event::VerticalRule(_)
                 | Event::Kern { .. }
                 | Event::Glue(_)
+                | Event::Alignment(_)
+                | Event::Whatsit(_)
                 | Event::Penalty { .. }
                 | Event::MaterializedBox(_)
                 | Event::UseBoxRegister { .. }
@@ -11865,6 +13564,8 @@ mod tests {
                 | Event::SetHyphenChar(_)
                 | Event::SetDefaultHyphenChar(_)
                 | Event::SetDefaultSkewChar(_)
+                | Event::SetBinOpPenalty(_)
+                | Event::SetRelPenalty(_)
                 | Event::SetFontDimen { .. }
                 | Event::SetPretolerance(_)
                 | Event::SetTolerance(_)
@@ -12680,6 +14381,7 @@ mod tests {
                 denominator,
                 bar: actual_bar,
                 thickness_sp,
+                ..
             } = &list.nodes[0]
             else {
                 panic!("fraction node expected for {source}");

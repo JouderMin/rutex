@@ -59,7 +59,9 @@ Register commands: \count, \dimen, \skip, \toks, \countdef, \dimendef,
                    \afterassignment, \aftergroup, \the, \showthe,
                    \globaldefs, \mag, \catcode, \sfcode, \uccode, \lccode,
                    \delcode, \escapechar, \endlinechar, \newlinechar
-Format loading: \input, \message, \errmessage, \write, \patterns (installs hyphenation patterns), \chardef,
+Format loading: \input, \endinput, \jobname, \openin, \read, \closein, \openout, \closeout,
+                \immediate, \write, \special, \show, \message, \errmessage, \patterns,
+                \chardef,
                 \uccode, \lccode, \sfcode, \delcode, \output, \setbox,
                 \hbox, \vbox, \vtop, \vcenter, \vrule, \hrule, \showlists, \showbox,
                 \wd, \ht, \dp
@@ -117,8 +119,13 @@ fn run(cli: Cli) -> Result<()> {
         font_dirs: cli.font_dirs.clone(),
         use_texmf: true,
     };
-    let document = rutex::typeset_in_dir(&source, cli.input.parent(), &options)
-        .with_context(|| cli.input.display().to_string())?;
+    let jobname = cli.input.file_stem().and_then(|name| name.to_str());
+    let document =
+        rutex::typeset_in_dir_with_jobname(&source, cli.input.parent(), jobname, &options)
+            .with_context(|| cli.input.display().to_string())?;
+    let log_path = cli.input.with_extension("log");
+    fs::write(&log_path, &document.log)
+        .with_context(|| format!("cannot write {}", log_path.display()))?;
     if document.pages.is_empty() {
         if output != Path::new("-") {
             println!("no pages of output");

@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(lookup("outer").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("protected").unwrap().coverage, Coverage::Partial);
         assert_eq!(lookup("ifmmode").unwrap().coverage, Coverage::Supported);
-        assert_eq!(lookup("over").unwrap().coverage, Coverage::Partial);
+        assert_eq!(lookup("over").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("overline").unwrap().coverage, Coverage::Partial);
         assert_eq!(lookup("radical").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("mathaccent").unwrap().coverage, Coverage::Supported);
@@ -305,11 +305,26 @@ mod tests {
             Coverage::Partial
         );
         assert_eq!(lookup("pdfoutput").unwrap().coverage, Coverage::Internal);
+        assert_eq!(lookup("halign").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("valign").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("tabskip").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("openin").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("write").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("special").unwrap().coverage, Coverage::Supported);
+        assert_eq!(
+            lookup("overwithdelims").unwrap().coverage,
+            Coverage::Supported
+        );
+        assert_eq!(
+            lookup("mathsurround").unwrap().coverage,
+            Coverage::Supported
+        );
+        assert_eq!(lookup("relpenalty").unwrap().coverage, Coverage::Supported);
         let summary = summary();
         assert_eq!(summary.total, 551);
-        assert_eq!(summary.supported, 184);
-        assert_eq!(summary.partial, 117);
+        assert_eq!(summary.supported, 220);
+        assert_eq!(summary.partial, 105);
         assert_eq!(summary.internal, 6);
-        assert_eq!(summary.missing, 244);
+        assert_eq!(summary.missing, 220);
     }
 }

@@ -15,5 +15,5 @@ mod position;
 pub use diagnostics::{Diagnostic, DiagnosticLevel, DiagnosticSink};
 pub use dimensions::{Glue, GlueOrder, OrderedGlue, SP_PER_POINT, Scaled};
 pub use mode::{Mode, ModeStack};
-pub use nodes::{BoxKind, BoxNode, GlyphNode, LeaderKind, LeaderNode, Node, NodeList};
+pub use nodes::{BoxKind, BoxNode, GlyphNode, LeaderKind, LeaderNode, Node, NodeList, Whatsit};
 pub use position::Position;

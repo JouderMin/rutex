@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rutex_core::{
     BoxKind, BoxNode, Diagnostic, DiagnosticLevel, GlyphNode, LeaderNode, Mode, Node, NodeList,
+    Whatsit,
 };
 pub use rutex_macros::LayoutSettings;
 use rutex_macros::{Error, Position, Result, Token, decode_tokens, encode_tokens};
@@ -21,8 +22,8 @@ use crate::boxes::{
     VBox, VItem,
 };
 use crate::expand::{
-    BoxCapture, BoxEvent, BoxSize, EquationNumber, EquationSide, Event, FontSpec, InsertSpec,
-    MathFontStyle, MathFontTable,
+    AlignmentAxis, AlignmentEntry, AlignmentEvent, BoxCapture, BoxEvent, BoxSize, EquationNumber,
+    EquationSide, Event, FontSpec, InsertSpec, MathFontStyle, MathFontTable,
 };
 use crate::fonts::{FontCatalog, FontFace, FontId, RenderOptions, ShapedItem};
 use crate::hyphenation::{HyphenationPatterns, Hyphenator, break_positions_with_dictionary};
@@ -52,6 +53,8 @@ struct LayoutParameters {
     null_delimiter_space: Scaled,
     delimiter_shortfall: Scaled,
     delimiter_factor: i32,
+    bin_op_penalty: i32,
+    rel_penalty: i32,
     box_max_depth: Scaled,
     split_max_depth: Scaled,
     max_depth: Scaled,
@@ -79,6 +82,8 @@ impl Default for LayoutParameters {
             null_delimiter_space: Scaled::ZERO,
             delimiter_shortfall: Scaled::ZERO,
             delimiter_factor: 0,
+            bin_op_penalty: 0,
+            rel_penalty: 0,
             box_max_depth: Scaled::from_sp(i64::from(i32::MAX)),
             split_max_depth: Scaled::from_sp(i64::from(i32::MAX)),
             max_depth: Scaled::from_sp(i64::from(i32::MAX)),
@@ -125,6 +130,8 @@ pub struct Document {
     pub fonts: FontCatalog,
     /// Diagnostics emitted while expanding and laying out the source document.
     pub diagnostics: Vec<Diagnostic>,
+    /// Transcript assembled from diagnostics, tracing, and `\write` log output.
+    pub log: String,
     /// Output magnification factor written to the XDV preamble and postamble.
     pub mag: u32,
 }
@@ -183,6 +190,7 @@ enum VerticalMaterial {
         height: Scaled,
         depth: Scaled,
     },
+    Whatsit(Box<Whatsit>),
 }
 
 enum LeaderPattern {
@@ -791,6 +799,17 @@ impl ParagraphBuilder {
         self.flush_nodes(fonts, settings, hyphenator)
     }
 
+    fn push_whatsit(
+        &mut self,
+        whatsit: Whatsit,
+        fonts: &mut FontCatalog,
+        settings: &LayoutSettings,
+        hyphenator: &Hyphenator,
+    ) -> Result<()> {
+        self.pending_nodes.push(Node::Whatsit(Box::new(whatsit)));
+        self.flush_nodes(fonts, settings, hyphenator)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_math(
         &mut self,
@@ -798,6 +817,7 @@ impl ParagraphBuilder {
         display: bool,
         math_fonts: &MathFontTable,
         spacing: MathSpacing,
+        surround: Scaled,
         params: &LayoutParameters,
         fonts: &mut FontCatalog,
         settings: &LayoutSettings,
@@ -817,8 +837,14 @@ impl ParagraphBuilder {
             params,
             self.font_position,
         )?;
+        if !display && surround != Scaled::ZERO {
+            self.parts.push(ParagraphPart::Fixed(HItem::Kern(surround)));
+        }
         self.parts
             .extend(items.into_iter().map(ParagraphPart::Fixed));
+        if !display && surround != Scaled::ZERO {
+            self.parts.push(ParagraphPart::Fixed(HItem::Kern(surround)));
+        }
         Ok(())
     }
 
@@ -1100,6 +1126,18 @@ impl ParagraphBuilder {
                         boxed: Box::new(pattern),
                     }));
                 }
+                Node::Special(bytes) => {
+                    self.flush_pending_codes(fonts, settings, hyphenator, false)?;
+                    self.parts
+                        .push(ParagraphPart::Fixed(HItem::Whatsit(Box::new(
+                            Whatsit::Special(bytes),
+                        ))));
+                }
+                Node::Whatsit(whatsit) => {
+                    self.flush_pending_codes(fonts, settings, hyphenator, false)?;
+                    self.parts
+                        .push(ParagraphPart::Fixed(HItem::Whatsit(whatsit)));
+                }
                 Node::Glyph(_) => {
                     return Err(Error::at(
                         "resolved glyph node appeared before shaping",
@@ -1110,8 +1148,7 @@ impl ParagraphBuilder {
                 | Node::Discretionary { .. }
                 | Node::Mark { .. }
                 | Node::Insert { .. }
-                | Node::Adjustment(_)
-                | Node::Special(_) => {
+                | Node::Adjustment(_) => {
                     return Err(Error::at(
                         "execution node is not supported by paragraph layout yet",
                         self.font_position,
@@ -1550,6 +1587,48 @@ fn hitems_to_node_list(items: &[HItem]) -> NodeList {
     NodeList::from_nodes(items.iter().map(hitem_to_node).collect())
 }
 
+fn strip_node_list_whatsits(list: &mut NodeList, output: &mut Vec<Whatsit>) {
+    let mut kept = Vec::new();
+    for mut node in mem::take(list).into_vec() {
+        match &mut node {
+            Node::Whatsit(whatsit) => match whatsit.as_ref() {
+                Whatsit::Special(_) => kept.push(node),
+                _ => output.push((**whatsit).clone()),
+            },
+            Node::Box(boxed) => {
+                strip_node_list_whatsits(&mut boxed.list, output);
+                kept.push(node);
+            }
+            Node::Leader(leader) => {
+                if let Node::Box(boxed) = leader.pattern.as_mut() {
+                    strip_node_list_whatsits(&mut boxed.list, output);
+                }
+                kept.push(node);
+            }
+            Node::Insert { list: insert, .. } => {
+                strip_node_list_whatsits(insert.as_mut(), output);
+                kept.push(node);
+            }
+            Node::Adjustment(list) => {
+                strip_node_list_whatsits(list.as_mut(), output);
+                kept.push(node);
+            }
+            Node::Discretionary {
+                pre_break,
+                post_break,
+                no_break,
+            } => {
+                strip_node_list_whatsits(pre_break.as_mut(), output);
+                strip_node_list_whatsits(post_break.as_mut(), output);
+                strip_node_list_whatsits(no_break.as_mut(), output);
+                kept.push(node);
+            }
+            _ => kept.push(node),
+        }
+    }
+    *list = NodeList::from_nodes(kept);
+}
+
 fn hitem_to_node(item: &HItem) -> Node {
     match item {
         HItem::Glyph(glyph) => Node::Glyph(Box::new(glyph_to_node(glyph))),
@@ -1610,6 +1689,10 @@ fn hitem_to_node(item: &HItem) -> Node {
             )
             .list,
         )),
+        HItem::Whatsit(whatsit) => match whatsit.as_ref() {
+            Whatsit::Special(bytes) => Node::Special(bytes.clone()),
+            other => Node::Whatsit(Box::new(other.clone())),
+        },
     }
 }
 
@@ -1702,6 +1785,10 @@ fn vitem_to_node(item: &VItem) -> Node {
             class: *class,
             value: value.clone(),
         },
+        VItem::Whatsit(whatsit) => match whatsit.as_ref() {
+            Whatsit::Special(bytes) => Node::Special(bytes.clone()),
+            other => Node::Whatsit(Box::new(other.clone())),
+        },
     }
 }
 
@@ -1730,6 +1817,7 @@ fn vitem_vertical_extent(item: &VItem) -> Scaled {
         VItem::Positioned { boxed, .. } => vitem_vertical_extent(boxed),
         VItem::Leader { glue, .. } => glue.width,
         VItem::Mark { .. } => Scaled::ZERO,
+        VItem::Whatsit(_) => Scaled::ZERO,
     }
 }
 
@@ -1750,6 +1838,7 @@ fn measure_vbox_items(items: Vec<VItem>, width: Scaled) -> VBox {
             },
             VItem::Leader { .. } => depth,
             VItem::Mark { .. } => depth,
+            VItem::Whatsit(_) => depth,
             VItem::Glue(_) | VItem::OrderedGlue(_) | VItem::Kern(_) | VItem::Penalty(_) => {
                 Scaled::ZERO
             }
@@ -1782,6 +1871,326 @@ fn append_vbox_node(existing: Option<&BoxNode>, appended: BoxNode) -> BoxNode {
     items.extend(appended.items);
     let merged = measure_vbox_items(items, width);
     vbox_to_box_node(&merged, kind, Scaled::ZERO, Scaled::ZERO, merged.width)
+}
+
+fn materialize_alignment(
+    event: &AlignmentEvent,
+    settings: &LayoutSettings,
+    params: &LayoutParameters,
+) -> Result<BoxNode> {
+    match event.axis {
+        AlignmentAxis::Horizontal => materialize_halign(event, settings, params),
+        AlignmentAxis::Vertical => materialize_valign(event),
+    }
+}
+
+fn alignment_hbox_from_segments(segments: &[BoxNode], target: Scaled) -> Result<HBox> {
+    let mut items = Vec::new();
+    for segment in segments {
+        items.extend(hbox_from_box_node(segment)?.items);
+    }
+    let natural = HBox::from_items(items.clone()).width;
+    fit_horizontal_glue(&mut items, natural, target);
+    let mut boxed = HBox::from_items(items);
+    boxed.width = target;
+    Ok(boxed)
+}
+
+fn alignment_segments_natural_width(segments: &[BoxNode]) -> Scaled {
+    segments.iter().map(|segment| segment.width).sum()
+}
+
+fn materialize_halign(
+    event: &AlignmentEvent,
+    settings: &LayoutSettings,
+    params: &LayoutParameters,
+) -> Result<BoxNode> {
+    let columns = event.tabskips.len().saturating_sub(1);
+    let mut widths = vec![Scaled::ZERO; columns];
+    for entry in &event.entries {
+        let AlignmentEntry::Row { cells } = entry else {
+            continue;
+        };
+        for cell in cells {
+            if cell.span != 1 || cell.column >= columns {
+                continue;
+            }
+            let width = cell
+                .segments
+                .iter()
+                .map(|segment| segment.width)
+                .sum::<Scaled>();
+            widths[cell.column] = widths[cell.column].max(width);
+        }
+    }
+    // A spanning entry can widen the columns it crosses; TeX assigns the
+    // excess to the last spanned column so the row can contain the entry.
+    for entry in &event.entries {
+        let AlignmentEntry::Row { cells } = entry else {
+            continue;
+        };
+        for cell in cells {
+            if cell.span <= 1 || cell.column >= columns {
+                continue;
+            }
+            let end = (cell.column + cell.span).min(columns);
+            let natural = alignment_segments_natural_width(&cell.segments);
+            let available = widths[cell.column..end].iter().copied().sum::<Scaled>()
+                + event.tabskips[cell.column + 1..end]
+                    .iter()
+                    .map(|glue| glue.width)
+                    .sum::<Scaled>();
+            if natural > available {
+                widths[end - 1] += natural - available;
+            }
+        }
+    }
+    let natural_row_width = widths.iter().copied().sum::<Scaled>()
+        + event.tabskips.iter().map(|glue| glue.width).sum::<Scaled>();
+    let target_row_width = match event.size {
+        Some(BoxSize::To(width)) => width,
+        Some(BoxSize::Spread(delta)) => natural_row_width + delta,
+        None => natural_row_width,
+    };
+    if target_row_width < Scaled::ZERO {
+        return Err(Error::at(
+            "alignment target width cannot be negative",
+            Position::default(),
+        ));
+    }
+
+    let mut items = Vec::new();
+    let mut last_depth: Option<Scaled> = None;
+    let mut alignment_width = target_row_width;
+    for entry in &event.entries {
+        match entry {
+            AlignmentEntry::Row { cells } => {
+                let mut row_items = Vec::new();
+                if let Some(leading) = event.tabskips.first() {
+                    row_items.push(HItem::OrderedGlue(*leading));
+                }
+                for cell in cells {
+                    let end = (cell.column + cell.span).min(columns);
+                    let column_width = widths[cell.column.min(columns)..end]
+                        .iter()
+                        .copied()
+                        .sum::<Scaled>();
+                    let internal_tabskip = if cell.span > 1 {
+                        event.tabskips[cell.column.min(columns) + 1..end]
+                            .iter()
+                            .map(|glue| glue.width)
+                            .sum::<Scaled>()
+                    } else {
+                        Scaled::ZERO
+                    };
+                    let target = column_width + internal_tabskip;
+                    let cell_box = alignment_hbox_from_segments(&cell.segments, target)?;
+                    row_items.push(HItem::Box {
+                        boxed: Box::new(cell_box),
+                        x_offset: Scaled::ZERO,
+                        shift: Scaled::ZERO,
+                        advance: target,
+                    });
+                    if let Some(boundary) = event.tabskips.get(end) {
+                        row_items.push(HItem::OrderedGlue(*boundary));
+                    }
+                }
+                let natural = HBox::from_items(row_items.clone()).width;
+                fit_horizontal_glue(&mut row_items, natural, target_row_width);
+                let mut row = HBox::from_items(row_items);
+                row.width = target_row_width;
+                if let Some(previous_depth) = last_depth
+                    && previous_depth > NO_INTERLINE_DEPTH
+                {
+                    let baseline_gap = settings.baseline_skip - previous_depth - row.height;
+                    let gap = if baseline_gap < params.lineskiplimit {
+                        params.lineskip
+                    } else {
+                        baseline_gap
+                    };
+                    if gap != Scaled::ZERO {
+                        items.push(VItem::Glue(Glue::fixed(gap)));
+                    }
+                }
+                last_depth = Some(row.depth);
+                items.push(VItem::HBox(row));
+            }
+            AlignmentEntry::NoAlign(node) => {
+                let content = vbox_from_box_node(node)?;
+                alignment_width = alignment_width.max(content.width);
+                for item in content.items {
+                    last_depth = match &item {
+                        VItem::HBox(line) => Some(line.depth),
+                        VItem::VBox(inner) => Some(inner.depth),
+                        VItem::Rule { depth, .. } => Some(*depth),
+                        VItem::Positioned { boxed, shift, .. } => match boxed.as_ref() {
+                            VItem::HBox(line) => Some(line.depth - *shift),
+                            VItem::VBox(inner) => Some(inner.depth - *shift),
+                            VItem::Rule { depth, .. } => Some(*depth - *shift),
+                            _ => None,
+                        },
+                        VItem::Leader { boxed, .. } => match boxed.as_ref() {
+                            VItem::HBox(line) => Some(line.depth),
+                            VItem::VBox(inner) => Some(inner.depth),
+                            VItem::Rule { depth, .. } => Some(*depth),
+                            _ => None,
+                        },
+                        VItem::Glue(_)
+                        | VItem::OrderedGlue(_)
+                        | VItem::Kern(_)
+                        | VItem::Penalty(_)
+                        | VItem::Mark { .. }
+                        | VItem::Whatsit(_) => last_depth,
+                    };
+                    items.push(item);
+                }
+            }
+        }
+    }
+    let boxed = measure_vbox_items(items, alignment_width);
+    Ok(vbox_to_box_node(
+        &boxed,
+        BoxKind::Vertical,
+        Scaled::ZERO,
+        Scaled::ZERO,
+        boxed.width,
+    ))
+}
+
+fn alignment_vbox_from_segments(
+    segments: &[BoxNode],
+    target: Scaled,
+    width: Scaled,
+) -> Result<VBox> {
+    let mut items = Vec::new();
+    for segment in segments {
+        items.extend(vbox_from_box_node(segment)?.items);
+    }
+    let natural_box = measure_vbox_items(items.clone(), Scaled::ZERO);
+    let natural = natural_box.height + natural_box.depth;
+    fit_vertical_glue(&mut items, natural, target);
+    let mut boxed = measure_vbox_items(items, width);
+    boxed.height = target;
+    boxed.depth = Scaled::ZERO;
+    Ok(boxed)
+}
+
+fn materialize_valign(event: &AlignmentEvent) -> Result<BoxNode> {
+    let rows = event.tabskips.len().saturating_sub(1);
+    let mut heights = vec![Scaled::ZERO; rows];
+    for entry in &event.entries {
+        let AlignmentEntry::Row { cells } = entry else {
+            continue;
+        };
+        for cell in cells {
+            if cell.span != 1 || cell.column >= rows {
+                continue;
+            }
+            let extent = cell
+                .segments
+                .iter()
+                .map(|segment| segment.height + segment.depth)
+                .sum::<Scaled>();
+            heights[cell.column] = heights[cell.column].max(extent);
+        }
+    }
+    for entry in &event.entries {
+        let AlignmentEntry::Row { cells } = entry else {
+            continue;
+        };
+        for cell in cells {
+            if cell.span <= 1 || cell.column >= rows {
+                continue;
+            }
+            let end = (cell.column + cell.span).min(rows);
+            let natural = cell
+                .segments
+                .iter()
+                .map(|segment| segment.height + segment.depth)
+                .sum::<Scaled>();
+            let available = heights[cell.column..end].iter().copied().sum::<Scaled>()
+                + event.tabskips[cell.column + 1..end]
+                    .iter()
+                    .map(|glue| glue.width)
+                    .sum::<Scaled>();
+            if natural > available {
+                heights[end - 1] += natural - available;
+            }
+        }
+    }
+    let natural_height = heights.iter().copied().sum::<Scaled>()
+        + event.tabskips.iter().map(|glue| glue.width).sum::<Scaled>();
+    let target_height = match event.size {
+        Some(BoxSize::To(height)) => Some(height),
+        Some(BoxSize::Spread(delta)) => Some(natural_height + delta),
+        None => None,
+    };
+    if target_height.is_some_and(|height| height < Scaled::ZERO) {
+        return Err(Error::at(
+            "alignment target height cannot be negative",
+            Position::default(),
+        ));
+    }
+
+    let mut items = Vec::new();
+    for entry in &event.entries {
+        match entry {
+            AlignmentEntry::Row { cells } => {
+                let mut column_items = Vec::new();
+                let column_width = cells
+                    .iter()
+                    .flat_map(|cell| cell.segments.iter())
+                    .map(|segment| segment.width)
+                    .max()
+                    .unwrap_or(Scaled::ZERO);
+                if let Some(leading) = event.tabskips.first() {
+                    column_items.push(VItem::from_ordered_glue(*leading));
+                }
+                for cell in cells {
+                    let end = (cell.column + cell.span).min(rows);
+                    let target = heights[cell.column.min(rows)..end]
+                        .iter()
+                        .copied()
+                        .sum::<Scaled>()
+                        + event.tabskips[cell.column.min(rows) + 1..end]
+                            .iter()
+                            .map(|glue| glue.width)
+                            .sum::<Scaled>();
+                    let row = alignment_vbox_from_segments(&cell.segments, target, column_width)?;
+                    column_items.push(VItem::VBox(row));
+                    if let Some(boundary) = event.tabskips.get(end) {
+                        column_items.push(VItem::from_ordered_glue(*boundary));
+                    }
+                }
+                if let Some(target) = target_height {
+                    fit_vertical_glue(&mut column_items, natural_height, target);
+                }
+                let mut column = measure_vbox_items(column_items, column_width);
+                if let Some(target) = target_height {
+                    column.height = target;
+                    column.depth = Scaled::ZERO;
+                }
+                items.push(HItem::VBox {
+                    boxed: Box::new(column),
+                    x_offset: Scaled::ZERO,
+                    shift: Scaled::ZERO,
+                    advance: column_width,
+                });
+            }
+            AlignmentEntry::NoAlign(node) => {
+                let horizontal = hbox_from_box_node(node)?;
+                items.extend(horizontal.items);
+            }
+        }
+    }
+    let boxed = HBox::from_items(items);
+    Ok(hbox_to_box_node(
+        BoxKind::Horizontal,
+        &boxed,
+        Scaled::ZERO,
+        Scaled::ZERO,
+        boxed.width,
+    ))
 }
 
 struct SplitVBox {
@@ -1945,6 +2354,8 @@ fn vbox_from_box_node(boxed: &BoxNode) -> Result<VBox> {
                 class: *class,
                 value: value.clone(),
             },
+            Node::Special(bytes) => VItem::Whatsit(Box::new(Whatsit::Special(bytes.clone()))),
+            Node::Whatsit(whatsit) => VItem::Whatsit(whatsit.clone()),
             _ => {
                 return Err(Error::at(
                     "vertical box contains an unsupported node",
@@ -2009,6 +2420,8 @@ fn node_to_hitem(node: &Node) -> Result<HItem> {
             };
             Ok(HItem::Adjustment(Box::new(vbox_from_box_node(&root)?)))
         }
+        Node::Special(bytes) => Ok(HItem::Whatsit(Box::new(Whatsit::Special(bytes.clone())))),
+        Node::Whatsit(whatsit) => Ok(HItem::Whatsit(whatsit.clone())),
         _ => Err(Error::at(
             "materialized horizontal box contains an unshaped or unsupported node",
             Position::default(),
@@ -2044,6 +2457,8 @@ fn node_to_vitem(node: &Node) -> Result<VItem> {
             class: *class,
             value: value.clone(),
         }),
+        Node::Special(bytes) => Ok(VItem::Whatsit(Box::new(Whatsit::Special(bytes.clone())))),
+        Node::Whatsit(whatsit) => Ok(VItem::Whatsit(whatsit.clone())),
         _ => Err(Error::at(
             "materialized vertical box contains an unsupported node",
             Position::default(),
@@ -2396,7 +2811,15 @@ fn render_math_sequence(
             params,
             position,
         )?);
-        *previous_class = Some(node.class());
+        let class = node.class();
+        if !is_script_style(*current_style) {
+            match class {
+                rutex_math::AtomClass::Bin => items.push(HItem::Penalty(params.bin_op_penalty)),
+                rutex_math::AtomClass::Rel => items.push(HItem::Penalty(params.rel_penalty)),
+                _ => {}
+            }
+        }
+        *previous_class = Some(class);
     }
     Ok(())
 }
@@ -2624,6 +3047,8 @@ fn render_math_node(
             denominator,
             bar,
             thickness_sp,
+            left_delimiter,
+            right_delimiter,
         } => {
             let numerator_style = style.fraction_numerator();
             let denominator_style = style.fraction_denominator();
@@ -2685,8 +3110,18 @@ fn render_math_node(
             let denominator_down =
                 denominator_base.max(denominator_box.height + half_down + clearance - axis);
             let denominator_shift = -denominator_down;
+            let left_space = if left_delimiter.is_some() {
+                Scaled::ZERO
+            } else {
+                params.null_delimiter_space
+            };
+            let right_space = if right_delimiter.is_some() {
+                Scaled::ZERO
+            } else {
+                params.null_delimiter_space
+            };
             let mut items = Vec::with_capacity(6);
-            items.push(HItem::Kern(params.null_delimiter_space));
+            items.push(HItem::Kern(left_space));
             items.push(positioned_math_box(
                 numerator_box,
                 numerator_lead,
@@ -2704,8 +3139,47 @@ fn render_math_node(
                     axis,
                 ));
             }
-            items.push(HItem::Kern(width + params.null_delimiter_space));
-            Ok(vec![math_flow_box(HBox::from_items(items))])
+            items.push(HItem::Kern(width + right_space));
+            let fraction_box = HBox::from_items(items);
+            if left_delimiter.is_none() && right_delimiter.is_none() {
+                return Ok(vec![math_flow_box(fraction_box)]);
+            }
+            let height = (fraction_box.height - axis).max(Scaled::ZERO);
+            let depth = (fraction_box.depth + axis).max(Scaled::ZERO);
+            let extent = Scaled::from_sp(height.max(depth).raw().max(0) * 2);
+            let desired = Scaled::from_sp(
+                (extent.raw() * i64::from(params.delimiter_factor.max(0)) / 1000)
+                    .max((extent - params.delimiter_shortfall).raw())
+                    .max(0),
+            );
+            let visual_size = math_style_size(base_size, style);
+            let mut parts = Vec::with_capacity(3);
+            if let Some(delimiter) = left_delimiter {
+                parts.push(math_flow_box(render_math_delimiter(
+                    delimiter,
+                    style,
+                    visual_size,
+                    desired,
+                    axis,
+                    fonts,
+                    math_fonts,
+                    position,
+                )?));
+            }
+            parts.push(math_flow_box(fraction_box));
+            if let Some(delimiter) = right_delimiter {
+                parts.push(math_flow_box(render_math_delimiter(
+                    delimiter,
+                    style,
+                    visual_size,
+                    desired,
+                    axis,
+                    fonts,
+                    math_fonts,
+                    position,
+                )?));
+            }
+            Ok(vec![math_flow_box(HBox::from_items(parts))])
         }
         MathNode::Overline(body) | MathNode::Underline(body) => {
             let body_style = if matches!(node, MathNode::Overline(_)) {
@@ -2814,6 +3288,7 @@ fn render_math_node(
             };
             Ok(vec![item])
         }
+        MathNode::HorizontalGlue(glue) => Ok(vec![HItem::from_ordered_glue(*glue)]),
         MathNode::MathGlue(_)
         | MathNode::MathKern(_)
         | MathNode::NoScript
@@ -3554,7 +4029,15 @@ fn render_math_fenced_segments(
             params,
             position,
         )?);
-        previous_class = Some(node.class());
+        let class = node.class();
+        if !is_script_style(current_style) {
+            match class {
+                rutex_math::AtomClass::Bin => items.push(HItem::Penalty(params.bin_op_penalty)),
+                rutex_math::AtomClass::Rel => items.push(HItem::Penalty(params.rel_penalty)),
+                _ => {}
+            }
+        }
+        previous_class = Some(class);
     }
     segments.push((HBox::from_items(items), None));
     Ok(segments)
@@ -4258,6 +4741,51 @@ impl Paginator {
         self.break_overfull_pages();
     }
 
+    fn push_alignment(
+        &mut self,
+        mut alignment: VBox,
+        vsize: Scaled,
+        hsize: Scaled,
+        baseline_skip: Scaled,
+    ) {
+        let first_height = alignment.items.iter().find_map(vitem_box_height);
+        let mut leading_gap = Scaled::ZERO;
+        if let Some(previous_depth) = self.last_depth
+            && previous_depth > NO_INTERLINE_DEPTH
+            && let Some(height) = first_height
+        {
+            let baseline_gap = baseline_skip - previous_depth - height;
+            let gap = if baseline_gap < self.params.lineskiplimit {
+                self.params.lineskip
+            } else {
+                baseline_gap
+            };
+            if gap != Scaled::ZERO {
+                alignment.items.insert(0, VItem::Glue(Glue::fixed(gap)));
+                leading_gap = gap;
+            }
+        } else if self.last_depth.is_none() {
+            self.page_vsize = vsize;
+            if let Some(height) = first_height
+                && self.params.top_skip.width > height
+            {
+                let top_gap = self.params.top_skip.width - height;
+                let glue = OrderedGlue {
+                    width: top_gap,
+                    ..self.params.top_skip
+                };
+                alignment.items.insert(0, VItem::from_ordered_glue(glue));
+                leading_gap = top_gap;
+            }
+        }
+        self.used_extent += alignment.height + alignment.depth + leading_gap;
+        self.last_depth = alignment.items.iter().rev().find_map(vitem_box_depth);
+        self.content_width = self.content_width.max(hsize).max(alignment.width);
+        self.last_line_width = alignment.width;
+        self.items.extend(alignment.items);
+        self.break_overfull_pages();
+    }
+
     fn push_display(&mut self, display: DisplayBlock) {
         let trailing_gap = mem::replace(
             &mut self.pending_extra_gap,
@@ -4433,6 +4961,10 @@ impl Paginator {
         self.used_extent += gap.width;
         self.items.push(VItem::from_ordered_glue(gap));
         self.break_overfull_pages();
+    }
+
+    fn push_vertical_whatsit(&mut self, whatsit: Whatsit) {
+        self.items.push(VItem::Whatsit(Box::new(whatsit)));
     }
 
     fn break_overfull_pages(&mut self) {
@@ -4640,7 +5172,11 @@ impl Paginator {
 fn is_page_content(item: &VItem) -> bool {
     matches!(
         item,
-        VItem::HBox(_) | VItem::VBox(_) | VItem::Rule { .. } | VItem::Positioned { .. }
+        VItem::HBox(_)
+            | VItem::VBox(_)
+            | VItem::Rule { .. }
+            | VItem::Positioned { .. }
+            | VItem::Whatsit(_)
     )
 }
 
@@ -4781,6 +5317,12 @@ fn fit_horizontal_glue(items: &mut [HItem], natural: Scaled, target: Scaled) {
     if total == 0 {
         return;
     }
+    // TeX stops shrinking at the glue's shrink limit and leaves the box overfull.
+    let difference = if stretch {
+        difference
+    } else {
+        difference.max(-total)
+    };
     let mut remaining_difference = difference;
     let mut remaining_total = total;
     for item in items {
@@ -5116,7 +5658,7 @@ impl VerticalFrame {
                     self.used_extent += glue.width;
                 }
                 VItem::Penalty(_) => {}
-                VItem::Mark { .. } => {}
+                VItem::Mark { .. } | VItem::Whatsit(_) => {}
                 VItem::Kern(width) => {
                     self.used_extent += *width;
                     self.last_depth = None;
@@ -5185,7 +5727,7 @@ impl VerticalFrame {
                     self.last_depth = None;
                 }
                 VItem::Penalty(_) => {}
-                VItem::Mark { .. } => {}
+                VItem::Mark { .. } | VItem::Whatsit(_) => {}
                 VItem::Kern(width) => {
                     self.used_extent += *width;
                     self.last_depth = None;
@@ -5368,6 +5910,7 @@ pub struct LayoutAccumulator {
     mag_stack: Vec<u32>,
     pending_shipout: bool,
     shipped_pages: Vec<Page>,
+    shipped_whatsits: Vec<Whatsit>,
     box_registers: [Option<BoxNode>; 256],
     box_register_groups: Vec<Vec<(u8, Option<BoxNode>)>>,
     pending_stored_box: Option<(u8, BoxNode, bool, bool)>,
@@ -5424,6 +5967,7 @@ impl LayoutAccumulator {
             mag_stack: Vec::new(),
             pending_shipout: false,
             shipped_pages: Vec::new(),
+            shipped_whatsits: Vec::new(),
             box_registers: std::array::from_fn(|_| None),
             box_register_groups: Vec::new(),
             pending_stored_box: None,
@@ -5472,6 +6016,10 @@ impl LayoutAccumulator {
 
     pub(crate) fn take_ready_insert_penalties(&self) -> i32 {
         self.output_insert_penalties
+    }
+
+    pub(crate) fn take_shipped_whatsits(&mut self) -> Vec<Whatsit> {
+        mem::take(&mut self.shipped_whatsits)
     }
 
     pub(crate) fn query_tokens(&self, name: &str) -> Option<Vec<Token>> {
@@ -5588,6 +6136,9 @@ impl LayoutAccumulator {
                 } => self
                     .paginator
                     .push_vertical_rule(width, height, depth, vsize),
+                VerticalMaterial::Whatsit(whatsit) => {
+                    self.paginator.push_vertical_whatsit(*whatsit)
+                }
             },
         }
         self.last_badness = self.paginator.last_badness;
@@ -5863,7 +6414,8 @@ impl LayoutAccumulator {
         Ok(())
     }
 
-    fn ship_box_node(&mut self, node: BoxNode) -> Result<()> {
+    fn ship_box_node(&mut self, mut node: BoxNode) -> Result<()> {
+        strip_node_list_whatsits(&mut node.list, &mut self.shipped_whatsits);
         let content = if node.kind.is_horizontal() {
             let line = hbox_from_box_node(&node)?;
             VBox {
@@ -5883,6 +6435,33 @@ impl LayoutAccumulator {
             folio_baseline: PAGE_HEIGHT - MARGIN - FOOTLINE_SKIP,
             hoffset: self.layout_params.hoffset,
             voffset: self.layout_params.voffset,
+        });
+        Ok(())
+    }
+
+    fn push_whatsit_event(&mut self, whatsit: Whatsit) -> Result<()> {
+        if matches!(self.frames.last(), Some(BoxFrame::Vertical(_))) {
+            let settings = self.settings;
+            if let Some(BoxFrame::Vertical(frame)) = self.frames.last_mut() {
+                frame.finish_paragraph(
+                    &mut self.fonts,
+                    &self.hyphenator,
+                    &settings,
+                    &self.layout_params,
+                )?;
+                frame.items.push(VItem::Whatsit(Box::new(whatsit)));
+            }
+            return Ok(());
+        }
+        if !self.frames.is_empty() || self.builder.has_content() {
+            let settings = self.settings;
+            let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+            builder.push_whatsit(whatsit, &mut self.fonts, &settings, &self.hyphenator)?;
+            return Ok(());
+        }
+        self.flows.push(FlowBlock::Vertical {
+            material: VerticalMaterial::Whatsit(Box::new(whatsit)),
+            vsize: self.settings.vsize,
         });
         Ok(())
     }
@@ -5909,6 +6488,9 @@ impl LayoutAccumulator {
                     height,
                     depth,
                 } => frame.append_rule(width, height, depth),
+                VerticalMaterial::Whatsit(whatsit) => {
+                    frame.items.push(VItem::Whatsit(whatsit));
+                }
             }
             return Ok(());
         }
@@ -6318,6 +6900,7 @@ impl LayoutAccumulator {
                         false,
                         &event.fonts,
                         event.spacing,
+                        event.surround,
                         &params,
                         &mut self.fonts,
                         &settings,
@@ -6414,6 +6997,50 @@ impl LayoutAccumulator {
                 let builder = active_builder_mut(&mut self.frames, &mut self.builder);
                 builder.push_glue(event.glue, &mut self.fonts, &settings, &self.hyphenator)?;
             }
+            Event::Alignment(event) => {
+                if self.frames.is_empty()
+                    && !self.builder.has_content()
+                    && event.axis == AlignmentAxis::Horizontal
+                {
+                    self.flush_flows_to_paginator()?;
+                    let node = materialize_alignment(event, &self.settings, &self.layout_params)?;
+                    if let Ok(alignment) = vbox_from_box_node(&node) {
+                        self.paginator.push_alignment(
+                            alignment,
+                            self.settings.vsize,
+                            self.settings.hsize,
+                            self.settings.baseline_skip,
+                        );
+                        return Ok(());
+                    }
+                }
+                let starts_valign_paragraph = self.frames.is_empty()
+                    && !self.builder.has_content()
+                    && event.axis == AlignmentAxis::Vertical;
+                if starts_valign_paragraph && self.settings.par_indent != Scaled::ZERO {
+                    let mut indent = empty_box_node();
+                    indent.width = self.settings.par_indent;
+                    indent.advance = self.settings.par_indent;
+                    self.builder.push_box_node(
+                        indent,
+                        &mut self.fonts,
+                        &self.settings,
+                        &self.hyphenator,
+                    )?;
+                }
+                let inline = starts_valign_paragraph
+                    || self.frames.last().map_or_else(
+                        || self.builder.has_content(),
+                        |frame| matches!(frame, BoxFrame::Horizontal(_)),
+                    );
+                let mut node = materialize_alignment(event, &self.settings, &self.layout_params)?;
+                if let Some((x_offset, shift)) = mem::take(&mut self.pending_motion) {
+                    node.x_offset += x_offset;
+                    node.shift += shift;
+                }
+                self.append_box_node(node, inline)?;
+            }
+            Event::Whatsit(whatsit) => self.push_whatsit_event((**whatsit).clone())?,
             Event::Penalty { value, vertical } if *vertical => {
                 self.push_vertical_material(
                     VerticalMaterial::Penalty(*value),
@@ -6778,6 +7405,8 @@ impl LayoutAccumulator {
                 self.layout_params.delimiter_shortfall = *value;
             }
             Event::SetDelimiterFactor(value) => self.layout_params.delimiter_factor = *value,
+            Event::SetBinOpPenalty(value) => self.layout_params.bin_op_penalty = *value,
+            Event::SetRelPenalty(value) => self.layout_params.rel_penalty = *value,
             Event::SetDisplayWidth(value) => self.settings.display_width = Some(*value),
             Event::SetDisplayIndent(value) => self.settings.display_indent = Some(*value),
             Event::SetAboveDisplaySkip(value) => {
@@ -6911,6 +7540,7 @@ impl LayoutAccumulator {
             pages,
             fonts: self.fonts,
             diagnostics: mem::take(&mut self.diagnostics),
+            log: String::new(),
             mag: self.mag,
         })
     }
@@ -6934,6 +7564,7 @@ impl LayoutAccumulator {
             pages: mem::take(&mut self.shipped_pages),
             fonts: self.fonts,
             diagnostics: mem::take(&mut self.diagnostics),
+            log: String::new(),
             mag: self.mag,
         })
     }
@@ -7021,7 +7652,8 @@ mod tests {
                 | VItem::Rule { .. }
                 | VItem::Positioned { .. }
                 | VItem::Leader { .. }
-                | VItem::Mark { .. } => None,
+                | VItem::Mark { .. }
+                | VItem::Whatsit(_) => None,
             })
             .collect()
     }
@@ -7076,6 +7708,7 @@ mod tests {
                 | HItem::Penalty(_)
                 | HItem::Leader { .. }
                 | HItem::Adjustment(_)
+                | HItem::Whatsit(_)
                 | HItem::Discretionary(_) => {}
             }
         }
@@ -7088,7 +7721,7 @@ mod tests {
                 VItem::VBox(inner) => append_vbox_text(document, inner, text),
                 VItem::Glue(_) => text.push(' '),
                 VItem::OrderedGlue(_) => text.push(' '),
-                VItem::Penalty(_) | VItem::Mark { .. } => {}
+                VItem::Penalty(_) | VItem::Mark { .. } | VItem::Whatsit(_) => {}
                 VItem::Kern(_) | VItem::Rule { .. } | VItem::Leader { .. } => {}
                 VItem::Positioned { boxed, .. } => match boxed.as_ref() {
                     VItem::HBox(line) => append_box_text(document, line, text),
@@ -7171,7 +7804,7 @@ mod tests {
                 }
                 HItem::Leader { glue, .. } => x += glue.width,
                 HItem::Adjustment(_) => {}
-                HItem::Penalty(_) | HItem::Discretionary(_) => {}
+                HItem::Penalty(_) | HItem::Discretionary(_) | HItem::Whatsit(_) => {}
             }
         }
         placed
@@ -7273,7 +7906,7 @@ mod tests {
                     }
                 }
                 VItem::Leader { glue, .. } => vertical_gap += glue.width,
-                VItem::Mark { .. } => {}
+                VItem::Mark { .. } | VItem::Whatsit(_) => {}
             }
         }
         distances

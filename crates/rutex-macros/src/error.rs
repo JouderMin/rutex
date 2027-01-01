@@ -4,10 +4,11 @@ pub use rutex_core::Position;
 
 /// A compilation error associated with a source position.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("line {}, column {}: {}", .position.line, .position.column, .message)]
+#[error("line {}, column {}: {}{}", .position.line, .position.column, .message, .help.as_ref().map(|help| format!("\nhelp: {help}")).unwrap_or_default())]
 pub struct Error {
     message: String,
     position: Position,
+    help: Option<String>,
 }
 
 impl Error {
@@ -16,7 +17,14 @@ impl Error {
         Self {
             message: message.into(),
             position,
+            help: None,
         }
+    }
+
+    /// Attaches optional TeX-style help text to the error.
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
     }
 
     /// Returns the diagnostic message without location formatting.
@@ -32,6 +40,11 @@ impl Error {
     /// Returns the one-based source column.
     pub fn column(&self) -> usize {
         self.position.column
+    }
+
+    /// Returns optional TeX-style help text for the error.
+    pub fn help(&self) -> Option<&str> {
+        self.help.as_deref()
     }
 }
 

@@ -64,7 +64,7 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - `\long`, `\outer`, and `\protected` prefixes; `\noexpand`, `\unexpanded`, `\expanded`, `\futurelet`, `\uppercase`, `\lowercase`, and `\csname...\endcsname`.
 - Numeric, character, box, mode, and definition conditionals, including `\if`, `\ifcat`, `\ifnum`, `\ifdim`, `\ifodd`, `\ifcase`, `\ifx`, `\ifdefined`, and `\ifcsname`.
 - Count, dimension, glue, mu glue, token, and box registers with `*def` aliases, arithmetic, group restoration, `\the`, `\afterassignment`, and `\aftergroup`.
-- Explicit groups with `\begingroup` and `\endgroup`, expandable space skipping with `\ignorespaces`, and scoped `\everypar`, `\everyhbox`, `\everyvbox`, `\everymath`, and `\everydisplay` token lists.
+- Explicit groups with `\begingroup` and `\endgroup`, expandable space skipping with `\ignorespaces`, and scoped `\everypar`, `\everyhbox`, `\everyvbox`, `\everymath`, `\everydisplay`, and `\everycr` token lists.
 - Lazy tokenization so `\catcode`, `\endlinechar`, active characters, and `^^` notation affect later input immediately.
 
 ### Paragraphs, spacing, and output
@@ -74,8 +74,11 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - TFM-relative `em`/`ex` units, ordered `\baselineskip`/`\topskip`/`\splittopskip`, `\leftskip`, `\rightskip`, `\parfillskip`, and space-factor-aware `\spaceskip`/`\xspaceskip`.
 - Knuth–Liang hyphenation from per-language `\patterns` and `\hyphenation` dictionaries selected by `\language`/`\setlanguage`, with `\lefthyphenmin`, `\righthyphenmin`, manual `\-`, and per-font `\hyphenchar`.
 - Ordered glue including `fil`, `fill`, and `filll`; `\hskip`, `\vskip`, `\hfil`, `\hfill`, `\hfilneg`, `\hss`, `\vfil`, `\vfill`, `\vfilneg`, `\vss`, and `\penalty`.
+- Horizontal and vertical alignments: `\halign`, `\valign`, `\cr`, `\crcr`, `\omit`, `\span`, `\noalign`, `\everycr`, and preamble-scoped `\tabskip`. Column and row dimensions include spanning entries and `to`/`spread` constraints; `\multispan` works through the same template scanner.
 - Explicit `\hbox`, `\vbox`, `\vtop`, and math `\vcenter`; horizontal/vertical rules, `\kern`, raise/lower, moveleft/moveright, forced page breaks, and A4 pagination.
 - Incremental `\output` execution: forced and natural page breaks hand box 255, `\outputpenalty`, insert boxes, `\insertpenalties`, and page marks to the output routine during expansion. `\deadcycles`/`\maxdeadcycles` fall back to shipping box 255, and Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
+- File streams and transcript output: `\jobname`, `\endinput`, `\openin`, `\read`, `\closein`, live `\ifeof`, `\openout`, `\write`, `\closeout`, and `\immediate`. Delayed file operations travel through boxes and execute only for shipped pages; `\write16` writes the transcript and `\write17`/`-1` write log-only entries.
+- `\special` whatsits pass through paragraphs, boxes, pagination, and XDV as positioned `xxx` instructions. `\show` reports token meanings, `\errhelp` attaches TeX-style help to errors, and `Document.log` collects messages, warnings, log writes, and basic `\tracingcommands`/`\tracingmacros` output.
 - Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` using vertical penalty/glue breakpoints, depth limits, remainder top-skip, and split marks.
 - Page inserts: `\insert` captures material by class, splits oversized material at its height limit, carries the remainder across pages with floating penalties, and exposes each page's material in its register before the output routine runs.
 - Page placement parameters: `\maxdepth`, `\hoffset`, and `\voffset` affect published pages and XDV placement.
@@ -97,6 +100,7 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - Inline and display math lists with TeX atom classes and spacing using `\thinmuskip`, `\medmuskip`, and `\thickmuskip`.
 - Math families assigned with `\textfont`, `\scriptfont`, and `\scriptscriptfont`; `\mathcode`, `\mathchardef`, `\delcode`, `\mathchoice`, and `\mathchar`.
 - Superscripts, subscripts, fractions, `\overline`, `\underline`, growing `\radical`, extensible delimiters, `\left`/`\right`/`\middle`, and accents via `\mathaccent`.
+- Generalized fractions: `\over`, `\atop`, `\above`, and the `withdelims` variants grow and center paired delimiters. Math alignments such as Plain-style `\eqalign` and `\displaylines` work inside display formulas, and `\mathsurround`, binary/relation penalties, delimiter sizing, null-delimiter, and script spacing parameters feed layout and read back with group scope.
 - Materialized `\hbox`, `\vbox`, `\vtop`, and axis-centered `\vcenter` nodes inside inline or display formulas.
 - Large operators, limits modes, equation numbers, short/long display glue, and TFM math fontdimens without Computer Modern fallback constants.
 
@@ -164,7 +168,7 @@ Display math centers a block on `\hsize`, supports `\eqno`/`\leqno`, and uses as
 
 `crates/rutex-primitives` records the 551 named primitives registered by an INITEX pdfTeX 1.40.29 baseline: 322 TeX82, 70 eTeX, and 159 pdfTeX extensions. Plain TeX and LaTeX macros are excluded.
 
-Current coverage is 184 `Supported`, 117 `Partial`, 6 `Internal`, and 244 `Missing`.
+Current coverage is 220 `Supported`, 105 `Partial`, 6 `Internal`, and 220 `Missing`.
 
 ```rust
 use rutex_primitives::{Coverage, lookup, summary};
@@ -174,7 +178,7 @@ assert_eq!(lookup("\\pdfoutput").unwrap().origin.to_string(), "pdfTeX");
 println!("{:?}", summary());
 ```
 
-Alignment environments, the remaining insert ratio/diagnostic edges, math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
+The remaining insert ratio/diagnostic edges, interaction/error-help and detailed tracing behavior, math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
 
 ## Development
 

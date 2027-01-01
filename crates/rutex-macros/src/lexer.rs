@@ -209,6 +209,8 @@ pub(crate) struct Lexer<'a> {
     last_was_paragraph: bool,
     held: Option<RawChar>,
     pending_final_newline: bool,
+    end_after_line: bool,
+    finished_line: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -236,7 +238,13 @@ impl<'a> Lexer<'a> {
             last_was_paragraph: false,
             held: None,
             pending_final_newline,
+            end_after_line: false,
+            finished_line: false,
         }
+    }
+
+    fn end_after_line(&mut self) {
+        self.end_after_line = true;
     }
 
     fn base_dir(&self) -> Option<PathBuf> {
@@ -249,6 +257,9 @@ impl<'a> Lexer<'a> {
         endlinechar: Option<u8>,
     ) -> Result<Option<Token>> {
         loop {
+            if self.finished_line {
+                return Ok(None);
+            }
             if self.held.is_none()
                 && self.leading_space.is_none()
                 && !self.after_control_word
@@ -308,6 +319,9 @@ impl<'a> Lexer<'a> {
             };
             let category = catcodes.get(raw.byte);
             let physical_newline = raw.physical_newline;
+            if physical_newline && self.end_after_line {
+                self.finished_line = true;
+            }
             if physical_newline && endlinechar.is_none() {
                 self.line_has_nonblank = false;
                 self.after_control_word = false;
@@ -725,6 +739,24 @@ impl<'a> TokenInput<'a> {
         self.deferred_lines
             .push(std::mem::take(&mut self.token_lines));
         self.lexers.push(Lexer::new_owned(source, base_dir));
+    }
+
+    pub(crate) fn end_current_source(&mut self) {
+        if let Some(lexer) = self.lexers.last_mut() {
+            lexer.end_after_line();
+        }
+    }
+
+    pub(crate) fn tokenize_line(&self, line: &str) -> Result<Vec<Token>> {
+        let mut source = line.to_owned();
+        source.push('\n');
+        let mut lexer = Lexer::new_owned(source, None);
+        let endlinechar = u8::try_from(self.endlinechar).ok();
+        let mut tokens = Vec::new();
+        while let Some(token) = lexer.next_token(&self.catcodes, endlinechar)? {
+            tokens.push(token);
+        }
+        Ok(tokens)
     }
 
     pub(crate) fn current_base_dir(&self) -> Option<PathBuf> {

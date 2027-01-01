@@ -221,6 +221,34 @@ pub enum Node {
     Leader(Box<LeaderNode>),
     /// A driver-specific special instruction.
     Special(Vec<u8>),
+    /// An output-time file or driver instruction carried through boxes.
+    Whatsit(Box<Whatsit>),
+}
+
+/// A non-printing instruction retained in a node list until output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whatsit {
+    /// A driver-specific special instruction.
+    Special(Vec<u8>),
+    /// Opens an output stream when the containing page is shipped.
+    OpenOut {
+        /// TeX output stream number (0 through 15).
+        stream: i8,
+        /// Destination path selected when the command was scanned.
+        path: String,
+    },
+    /// Writes one expanded line when the containing page is shipped.
+    Write {
+        /// TeX output stream number, including terminal and log streams.
+        stream: i8,
+        /// Expanded bytes, without an implicit trailing newline.
+        bytes: Vec<u8>,
+    },
+    /// Closes an output stream when the containing page is shipped.
+    CloseOut {
+        /// TeX output stream number (0 through 15).
+        stream: i8,
+    },
 }
 
 fn format_node_list(list: &NodeList, indent: usize, output: &mut String) {
@@ -314,6 +342,20 @@ fn format_node_list(list: &NodeList, indent: usize, output: &mut String) {
             Node::Special(bytes) => {
                 output.push_str(&format!("special {} bytes\n", bytes.len()));
             }
+            Node::Whatsit(whatsit) => match whatsit.as_ref() {
+                Whatsit::Special(bytes) => {
+                    output.push_str(&format!("special {} bytes\n", bytes.len()));
+                }
+                Whatsit::OpenOut { stream, path } => {
+                    output.push_str(&format!("openout {stream} {path}\n"));
+                }
+                Whatsit::Write { stream, bytes } => {
+                    output.push_str(&format!("write {stream} {} bytes\n", bytes.len()));
+                }
+                Whatsit::CloseOut { stream } => {
+                    output.push_str(&format!("closeout {stream}\n"));
+                }
+            },
         }
     }
 }

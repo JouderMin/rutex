@@ -396,6 +396,10 @@ pub enum MathNode {
         bar: bool,
         /// Explicit bar thickness in scaled points, or `None` for the default.
         thickness_sp: Option<i64>,
+        /// Optional left delimiter from `\overwithdelims` and friends.
+        left_delimiter: Option<Delimiter>,
+        /// Optional right delimiter from `\atopwithdelims` and friends.
+        right_delimiter: Option<Delimiter>,
     },
     /// A math list with a rule above it.
     Overline(Box<MathList>),
@@ -430,6 +434,8 @@ pub enum MathNode {
     },
     /// Explicit math glue produced by `\mskip`.
     MathGlue(MuGlue),
+    /// Non-math horizontal glue allowed inside a math list, such as `\hfil`.
+    HorizontalGlue(rutex_core::OrderedGlue),
     /// Explicit rigid math spacing produced by `\mkern`.
     MathKern(Mu),
     /// Suppresses the following math glue or kern in script styles.
@@ -489,9 +495,11 @@ impl MathNode {
             | Self::Radical { .. } => AtomClass::Ord,
             Self::Style(_) => AtomClass::Ord,
             Self::Class { class, .. } => *class,
-            Self::MathGlue(_) | Self::MathKern(_) | Self::NoScript | Self::SetMuSkip { .. } => {
-                AtomClass::Ord
-            }
+            Self::MathGlue(_)
+            | Self::HorizontalGlue(_)
+            | Self::MathKern(_)
+            | Self::NoScript
+            | Self::SetMuSkip { .. } => AtomClass::Ord,
             Self::Choice { .. } => AtomClass::Ord,
             Self::Fenced { .. } => AtomClass::Inner,
             Self::Middle(_) => AtomClass::Ord,

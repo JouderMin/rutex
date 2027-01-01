@@ -4,7 +4,7 @@
 //! here so layout code can continue to use the box module as its value layer.
 
 use crate::fonts::FontId;
-pub use rutex_core::LeaderKind;
+pub use rutex_core::{LeaderKind, Whatsit};
 pub use rutex_macros::{Glue, GlueOrder, OrderedGlue, SP_PER_POINT, Scaled};
 
 /// Penalty value that always forces a line break.
@@ -106,6 +106,8 @@ pub enum HItem {
     },
     /// Vertical material attached to the current paragraph line by `\vadjust`.
     Adjustment(Box<VBox>),
+    /// Non-printing output material carried in horizontal lists.
+    Whatsit(Box<Whatsit>),
 }
 
 impl Clone for HItem {
@@ -122,7 +124,8 @@ impl Clone for HItem {
             | Self::Box { .. }
             | Self::VBox { .. }
             | Self::Leader { .. }
-            | Self::Adjustment(_) => self.clone_complex(),
+            | Self::Adjustment(_)
+            | Self::Whatsit(_) => self.clone_complex(),
         }
     }
 }
@@ -169,6 +172,7 @@ impl HItem {
                 boxed: boxed.clone(),
             },
             Self::Adjustment(boxed) => Self::Adjustment(boxed.clone()),
+            Self::Whatsit(whatsit) => Self::Whatsit(whatsit.clone()),
             Self::Glyph(_)
             | Self::Glue(_)
             | Self::OrderedGlue(_)
@@ -194,6 +198,7 @@ impl HItem {
             Self::Box { advance, .. } => *advance,
             Self::VBox { advance, .. } => *advance,
             Self::Adjustment(_) => Scaled::ZERO,
+            Self::Whatsit(_) => Scaled::ZERO,
         }
     }
 }
@@ -288,6 +293,7 @@ pub(crate) fn accumulate_item_metrics(
             accumulate_item_metrics(boxed, &mut pattern_width, height, depth);
         }
         HItem::Adjustment(_) => {}
+        HItem::Whatsit(_) => {}
     }
 }
 
@@ -340,6 +346,8 @@ pub enum VItem {
         /// Encoded mark tokens.
         value: String,
     },
+    /// Non-printing output material carried in vertical lists.
+    Whatsit(Box<Whatsit>),
 }
 
 impl HItem {

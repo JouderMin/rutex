@@ -464,6 +464,7 @@ fn break_block_once(
             | HItem::VBox { .. }
             | HItem::Penalty(_)
             | HItem::Adjustment(_)
+            | HItem::Whatsit(_)
             | HItem::Discretionary(_) => {}
         }
     }
@@ -1365,6 +1366,7 @@ fn item_metrics(item: &HItem) -> Metrics {
             ..Metrics::default()
         },
         HItem::Adjustment(_) => Metrics::default(),
+        HItem::Whatsit(_) => Metrics::default(),
         HItem::Discretionary(discretionary) => sequence_metrics(&discretionary.no_break),
     }
 }
@@ -1536,6 +1538,7 @@ mod tests {
                 | HItem::VBox { .. }
                 | HItem::Leader { .. }
                 | HItem::Adjustment(_)
+                | HItem::Whatsit(_)
                 | HItem::Discretionary(_) => None,
             })
             .collect()

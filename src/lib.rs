@@ -25,6 +25,7 @@ pub use fonts::{FontCatalog, FontError, FontFace, FontId, RenderOptions};
 pub use layout::Document;
 pub use rutex_core::{
     BoxKind, BoxNode, Diagnostic, DiagnosticLevel, DiagnosticSink, Mode, ModeStack, Node, NodeList,
+    Whatsit,
 };
 pub use rutex_fontdb::FontSearcher;
 pub use rutex_macros::{Error, Position, Result, expand, lexer};
@@ -36,6 +37,7 @@ struct CatalogFontMetrics {
 
 struct AccumulatorQueries {
     accumulator: Weak<RefCell<layout::LayoutAccumulator>>,
+    jobname: String,
 }
 
 impl expand::LayoutQueryProvider for AccumulatorQueries {
@@ -96,6 +98,17 @@ impl expand::LayoutQueryProvider for AccumulatorQueries {
         };
         Ok(accumulator.borrow().query_tokens(name))
     }
+
+    fn jobname(&self) -> String {
+        self.jobname.clone()
+    }
+
+    fn take_whatsits(&self) -> std::result::Result<Vec<rutex_core::Whatsit>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(Vec::new());
+        };
+        Ok(accumulator.borrow_mut().take_shipped_whatsits())
+    }
 }
 
 impl expand::FontMetricProvider for CatalogFontMetrics {
@@ -127,6 +140,16 @@ pub fn typeset_in_dir(
     base_dir: Option<&Path>,
     options: &RenderOptions,
 ) -> Result<Document> {
+    typeset_in_dir_with_jobname(source, base_dir, None, options)
+}
+
+/// Typesets source with an explicit `\jobname`, resolving `\input` from `base_dir`.
+pub fn typeset_in_dir_with_jobname(
+    source: &str,
+    base_dir: Option<&Path>,
+    jobname: Option<&str>,
+    options: &RenderOptions,
+) -> Result<Document> {
     let mut diagnostics = DiagnosticSink::new();
     let accumulator = Rc::new(RefCell::new(layout::LayoutAccumulator::new(options)));
     let font_metrics = CatalogFontMetrics {
@@ -134,6 +157,7 @@ pub fn typeset_in_dir(
     };
     let layout_queries = AccumulatorQueries {
         accumulator: Rc::downgrade(&accumulator),
+        jobname: jobname.unwrap_or("texput").to_owned(),
     };
     let mut session = expand::expand_source_in_dir_with_session_and_providers(
         source,
@@ -151,7 +175,6 @@ pub fn typeset_in_dir(
             &mut diagnostics,
         )?;
     }
-    let mut collected = diagnostics.into_entries();
     let accumulator = Rc::try_unwrap(accumulator)
         .ok()
         .expect("layout query provider holds only a weak reference");
@@ -161,12 +184,72 @@ pub fn typeset_in_dir(
     } else {
         accumulator.finish()?
     };
+    let whatsits = collect_document_whatsits(&document);
+    session.apply_whatsits(&whatsits, &mut diagnostics)?;
+    let mut collected = diagnostics.into_entries();
     collected.append(&mut document.diagnostics);
     if !uses_output_routine {
         collected.sort_by_key(|diagnostic| (diagnostic.position.line, diagnostic.position.column));
     }
     document.diagnostics = collected;
+    document.log = render_document_log(&document.diagnostics);
     Ok(document)
+}
+
+fn collect_document_whatsits(document: &Document) -> Vec<rutex_core::Whatsit> {
+    let mut output = Vec::new();
+    for page in &document.pages {
+        collect_vbox_whatsits(&page.content.items, &mut output);
+        if let Some(folio) = &page.folio {
+            collect_hbox_whatsits(&folio.items, &mut output);
+        }
+    }
+    output
+}
+
+fn collect_hbox_whatsits(items: &[boxes::HItem], output: &mut Vec<rutex_core::Whatsit>) {
+    for item in items {
+        match item {
+            boxes::HItem::Whatsit(whatsit) => output.push((**whatsit).clone()),
+            boxes::HItem::Box { boxed, .. } => collect_hbox_whatsits(&boxed.items, output),
+            boxes::HItem::VBox { boxed, .. } => collect_vbox_whatsits(&boxed.items, output),
+            boxes::HItem::Adjustment(boxed) => collect_vbox_whatsits(&boxed.items, output),
+            _ => {}
+        }
+    }
+}
+
+fn collect_vbox_whatsits(items: &[boxes::VItem], output: &mut Vec<rutex_core::Whatsit>) {
+    for item in items {
+        match item {
+            boxes::VItem::Whatsit(whatsit) => output.push((**whatsit).clone()),
+            boxes::VItem::HBox(line) => collect_hbox_whatsits(&line.items, output),
+            boxes::VItem::VBox(inner) => collect_vbox_whatsits(&inner.items, output),
+            boxes::VItem::Positioned { boxed, .. } => match boxed.as_ref() {
+                boxes::VItem::HBox(line) => collect_hbox_whatsits(&line.items, output),
+                boxes::VItem::VBox(inner) => collect_vbox_whatsits(&inner.items, output),
+                other => collect_vbox_whatsits(std::slice::from_ref(other), output),
+            },
+            _ => {}
+        }
+    }
+}
+
+fn render_document_log(entries: &[Diagnostic]) -> String {
+    let mut log = String::new();
+    for entry in entries {
+        let level = match entry.level {
+            DiagnosticLevel::Message => "message",
+            DiagnosticLevel::Log => "log",
+            DiagnosticLevel::Warning => "warning",
+            DiagnosticLevel::Error => "error",
+        };
+        log.push_str(&format!(
+            "{}:{} [{}] {}\n",
+            entry.position.line, entry.position.column, level, entry.message
+        ));
+    }
+    log
 }
 
 #[cfg(test)]

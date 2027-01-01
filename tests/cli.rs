@@ -60,7 +60,7 @@ fn cli_writes_default_custom_xdv_and_converted_pdf_paths() {
     let input = directory.join("sample.tex");
     fs::write(
         &input,
-        format!("{PLAIN_CATCODES}\\font\\tenrm=cmr10\\font\\tenbf=cmbx10\\def\\rm{{\\tenrm}}\\def\\bf{{\\tenbf}}\\def\\title{{RuTeX}}\\bf \\title\\rm\\par Hello, world!\\bye"),
+        format!("{PLAIN_CATCODES}\\font\\tenrm=cmr10\\font\\tenbf=cmbx10\\def\\rm{{\\tenrm}}\\def\\bf{{\\tenbf}}\\def\\title{{RuTeX}}\\bf \\title\\rm\\par Hello, world!\\message{{job=\\jobname}}\\bye"),
     )
     .unwrap();
 
@@ -70,6 +70,11 @@ fn cli_writes_default_custom_xdv_and_converted_pdf_paths() {
         .unwrap();
     assert!(default_status.success());
     assert_valid_pdf(&directory.join("sample.pdf"));
+    assert!(
+        fs::read_to_string(directory.join("sample.log"))
+            .unwrap()
+            .contains("job=sample")
+    );
 
     let custom_output = directory.join("custom.pdf");
     let custom_status = Command::new(env!("CARGO_BIN_EXE_rutex"))
