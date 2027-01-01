@@ -127,12 +127,14 @@ impl CatCodes {
     }
 }
 
+#[derive(Clone)]
 struct RawChar {
     byte: u8,
     position: Position,
     physical_newline: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Lexer<'a> {
     source: Cow<'a, str>,
     base_dir: Option<PathBuf>,
@@ -604,6 +606,7 @@ pub(crate) fn undefined_binding_message(name: &str) -> String {
 }
 
 /// Input stack used by expansion: pushed-back tokens come before live source.
+#[derive(Clone)]
 pub(crate) struct TokenInput<'a> {
     tokens: Vec<Token>,
     token_lines: Vec<usize>,

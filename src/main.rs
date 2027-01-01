@@ -61,11 +61,15 @@ Register commands: \count, \dimen, \skip, \toks, \countdef, \dimendef,
                    \delcode, \escapechar, \endlinechar, \newlinechar
 Format loading: \input, \message, \errmessage, \write, \patterns (installs hyphenation patterns), \chardef,
                 \uccode, \lccode, \sfcode, \delcode, \output, \setbox,
-                \hbox, \vbox, \vtop, \vrule, \hrule, \showlists, \showbox,
+                \hbox, \vbox, \vtop, \vcenter, \vrule, \hrule, \showlists, \showbox,
                 \wd, \ht, \dp
-Output boxes: \shipout, \box, \copy, \unvbox, \unhbox, \unvcopy, \unhcopy
-Spacing: \hskip, \vskip, \hfil, \hfill, \hfilneg, \hss,
-         \vfil, \vfill, \vfilneg, \vss, \penalty
+Output boxes: \shipout, \box, \copy, \unvbox, \unhbox, \unvcopy, \unhcopy,
+              \lastbox, \vsplit, \vadjust
+Spacing/nodes: \hskip, \vskip, \kern, \hfil, \hfill, \hfilneg, \hss,
+               \vfil, \vfill, \vfilneg, \vss, \penalty, \raise, \lower,
+               \moveleft, \moveright, \leaders, \cleaders, \xleaders,
+               \lastskip, \lastkern, \lastpenalty, \lastnodetype,
+               \unskip, \unkern, \unpenalty
 Layout assignments: \hsize, \parindent, \baselineskip, \parskip, \vsize,
                     \topskip, \lineskip, \lineskiplimit,
                     \scriptspace, \nulldelimiterspace, \delimitershortfall, \delimiterfactor,

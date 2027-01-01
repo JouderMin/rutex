@@ -4,6 +4,7 @@
 //! here so layout code can continue to use the box module as its value layer.
 
 use crate::fonts::FontId;
+pub use rutex_core::LeaderKind;
 pub use rutex_macros::{Glue, GlueOrder, OrderedGlue, SP_PER_POINT, Scaled};
 
 /// Penalty value that always forces a line break.
@@ -94,6 +95,17 @@ pub enum HItem {
         /// Distance added to the parent cursor after drawing the box.
         advance: Scaled,
     },
+    /// A repeating box or rule filling an adjustable glue segment.
+    Leader {
+        /// Adjustable width filled by repeated copies.
+        glue: OrderedGlue,
+        /// Alignment of full copies within the available width.
+        kind: LeaderKind,
+        /// One copy of the repeated material.
+        boxed: Box<HItem>,
+    },
+    /// Vertical material attached to the current paragraph line by `\vadjust`.
+    Adjustment(Box<VBox>),
 }
 
 impl Clone for HItem {
@@ -105,9 +117,12 @@ impl Clone for HItem {
             Self::OrderedGlue(glue) => Self::OrderedGlue(*glue),
             Self::Penalty(penalty) => Self::Penalty(*penalty),
             Self::Kern(width) => Self::Kern(*width),
-            Self::Rule { .. } | Self::Discretionary(_) | Self::Box { .. } | Self::VBox { .. } => {
-                self.clone_complex()
-            }
+            Self::Rule { .. }
+            | Self::Discretionary(_)
+            | Self::Box { .. }
+            | Self::VBox { .. }
+            | Self::Leader { .. }
+            | Self::Adjustment(_) => self.clone_complex(),
         }
     }
 }
@@ -148,6 +163,12 @@ impl HItem {
                 shift: *shift,
                 advance: *advance,
             },
+            Self::Leader { glue, kind, boxed } => Self::Leader {
+                glue: *glue,
+                kind: *kind,
+                boxed: boxed.clone(),
+            },
+            Self::Adjustment(boxed) => Self::Adjustment(boxed.clone()),
             Self::Glyph(_)
             | Self::Glue(_)
             | Self::OrderedGlue(_)
@@ -163,6 +184,7 @@ impl HItem {
             Self::Glyph(glyph) => glyph.width,
             Self::Glue(glue) => glue.width,
             Self::OrderedGlue(glue) => glue.width,
+            Self::Leader { glue, .. } => glue.width,
             Self::Penalty(_) => Scaled::ZERO,
             Self::Kern(width) => *width,
             Self::Rule { width, .. } => *width,
@@ -171,6 +193,7 @@ impl HItem {
             }
             Self::Box { advance, .. } => *advance,
             Self::VBox { advance, .. } => *advance,
+            Self::Adjustment(_) => Scaled::ZERO,
         }
     }
 }
@@ -259,6 +282,12 @@ pub(crate) fn accumulate_item_metrics(
             *height = (*height).max(boxed.height + *shift);
             *depth = (*depth).max(boxed.depth - *shift);
         }
+        HItem::Leader { glue, boxed, .. } => {
+            *width += glue.width;
+            let mut pattern_width = Scaled::ZERO;
+            accumulate_item_metrics(boxed, &mut pattern_width, height, depth);
+        }
+        HItem::Adjustment(_) => {}
     }
 }
 
@@ -275,6 +304,35 @@ pub enum VItem {
     OrderedGlue(OrderedGlue),
     /// Page-breaking cost retained between vertical items.
     Penalty(i32),
+    /// Rigid vertical spacing.
+    Kern(Scaled),
+    /// A horizontal rule in a vertical list.
+    Rule {
+        /// Width of the rule.
+        width: Scaled,
+        /// Extent above the rule's reference point.
+        height: Scaled,
+        /// Extent below the rule's reference point.
+        depth: Scaled,
+    },
+    /// A box displaced horizontally or vertically within a vertical list.
+    Positioned {
+        /// Underlying horizontal or vertical box.
+        boxed: Box<VItem>,
+        /// Horizontal displacement, positive to the right.
+        x_offset: Scaled,
+        /// Vertical displacement, positive upward.
+        shift: Scaled,
+    },
+    /// A repeating vertical pattern controlled by adjustable glue.
+    Leader {
+        /// Adjustable height filled by repeated copies.
+        glue: OrderedGlue,
+        /// Alignment of full copies within the available height.
+        kind: LeaderKind,
+        /// One copy of the repeated material.
+        boxed: Box<VItem>,
+    },
 }
 
 impl HItem {
@@ -290,6 +348,7 @@ impl HItem {
         match self {
             Self::Glue(glue) => Some(OrderedGlue::from_glue(*glue)),
             Self::OrderedGlue(glue) => Some(*glue),
+            Self::Leader { glue, .. } => Some(*glue),
             _ => None,
         }
     }
@@ -308,6 +367,7 @@ impl VItem {
         match self {
             Self::Glue(glue) => Some(OrderedGlue::from_glue(*glue)),
             Self::OrderedGlue(glue) => Some(*glue),
+            Self::Leader { glue, .. } => Some(*glue),
             _ => None,
         }
     }

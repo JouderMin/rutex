@@ -463,6 +463,15 @@ pub enum MathNode {
     },
     /// A `\middle` delimiter inside a [`MathNode::Fenced`] body.
     Middle(Option<Delimiter>),
+    /// A typeset horizontal or vertical box embedded in a math list.
+    Box {
+        /// Materialized box content and dimensions.
+        boxed: rutex_core::BoxNode,
+        /// Spacing class assigned to the box in the surrounding math list.
+        class: AtomClass,
+        /// Whether a vertical box is centered on the math axis.
+        vertical_center: bool,
+    },
 }
 
 impl MathNode {
@@ -486,6 +495,7 @@ impl MathNode {
             Self::Choice { .. } => AtomClass::Ord,
             Self::Fenced { .. } => AtomClass::Inner,
             Self::Middle(_) => AtomClass::Ord,
+            Self::Box { class, .. } => *class,
         }
     }
 }

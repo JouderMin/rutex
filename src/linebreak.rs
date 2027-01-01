@@ -313,11 +313,13 @@ fn break_block_once(
     breakpoints.clear();
     for (index, item) in block.iter().enumerate() {
         match item {
-            HItem::Glue(_) | HItem::OrderedGlue(_) => breakpoints.push(Breakpoint {
-                index,
-                penalty: 0,
-                hyphenated: false,
-            }),
+            HItem::Glue(_) | HItem::OrderedGlue(_) | HItem::Leader { .. } => {
+                breakpoints.push(Breakpoint {
+                    index,
+                    penalty: 0,
+                    hyphenated: false,
+                });
+            }
             HItem::Penalty(penalty) if *penalty < INFINITE_PENALTY => {
                 breakpoints.push(Breakpoint {
                     index,
@@ -339,6 +341,7 @@ fn break_block_once(
             | HItem::Box { .. }
             | HItem::VBox { .. }
             | HItem::Penalty(_)
+            | HItem::Adjustment(_)
             | HItem::Discretionary(_) => {}
         }
     }
@@ -1059,7 +1062,7 @@ fn item_metrics(item: &HItem) -> Metrics {
             width: glyph.width.raw(),
             ..Metrics::default()
         },
-        HItem::Glue(_) | HItem::OrderedGlue(_) => {
+        HItem::Glue(_) | HItem::OrderedGlue(_) | HItem::Leader { .. } => {
             let glue = item.glue().expect("glue item has a value");
             Metrics {
                 width: glue.width.raw(),
@@ -1094,6 +1097,7 @@ fn item_metrics(item: &HItem) -> Metrics {
             width: advance.raw(),
             ..Metrics::default()
         },
+        HItem::Adjustment(_) => Metrics::default(),
         HItem::Discretionary(discretionary) => sequence_metrics(&discretionary.no_break),
     }
 }
@@ -1263,6 +1267,8 @@ mod tests {
                 | HItem::Rule { .. }
                 | HItem::Box { .. }
                 | HItem::VBox { .. }
+                | HItem::Leader { .. }
+                | HItem::Adjustment(_)
                 | HItem::Discretionary(_) => None,
             })
             .collect()

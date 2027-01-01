@@ -234,7 +234,11 @@ mod tests {
         assert_eq!(lookup("hsize").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("def").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("font").unwrap().coverage, Coverage::Partial);
-        assert_eq!(lookup("hbox").unwrap().coverage, Coverage::Partial);
+        assert_eq!(lookup("hbox").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("vcenter").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("lastbox").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("leaders").unwrap().coverage, Coverage::Supported);
+        assert_eq!(lookup("vsplit").unwrap().coverage, Coverage::Partial);
         assert_eq!(lookup("chardef").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("input").unwrap().coverage, Coverage::Supported);
         assert_eq!(lookup("parskip").unwrap().coverage, Coverage::Supported);
@@ -303,9 +307,9 @@ mod tests {
         assert_eq!(lookup("pdfoutput").unwrap().coverage, Coverage::Internal);
         let summary = summary();
         assert_eq!(summary.total, 551);
-        assert_eq!(summary.supported, 112);
-        assert_eq!(summary.partial, 136);
-        assert_eq!(summary.internal, 9);
-        assert_eq!(summary.missing, 294);
+        assert_eq!(summary.supported, 145);
+        assert_eq!(summary.partial, 122);
+        assert_eq!(summary.internal, 8);
+        assert_eq!(summary.missing, 276);
     }
 }

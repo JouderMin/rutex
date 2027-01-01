@@ -68,6 +68,7 @@ pub fn typeset_in_dir(
                 rutex_core::Scaled::ZERO,
                 page.content.width,
             );
+            output.seed_box_register(255, content.clone());
             session.set_box_register(255, content);
             session
                 .run_output_routine(&mut |event| output.push(&event), &mut output_diagnostics)?;

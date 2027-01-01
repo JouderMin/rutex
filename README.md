@@ -71,9 +71,10 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - Knuth–Plass line breaking with four fitness classes, demerits, hyphen penalties, emergency stretch, forced breaks, and `\looseness` retries.
 - Knuth–Liang hyphenation from runtime `\patterns`, run-global `\hyphenation` exceptions, `\lefthyphenmin`, `\righthyphenmin`, and manual `\-`.
 - Ordered glue including `fil`, `fill`, and `filll`; `\hskip`, `\vskip`, `\hfil`, `\hfill`, `\hfilneg`, `\hss`, `\vfil`, `\vfill`, `\vfilneg`, `\vss`, and `\penalty`.
-- Explicit `\hbox`, `\vbox`, and `\vtop`, rules, fixed-width glue stretching, forced page breaks, and A4 pagination.
+- Explicit `\hbox`, `\vbox`, `\vtop`, and math `\vcenter`; horizontal/vertical rules, `\kern`, raise/lower, moveleft/moveright, forced page breaks, and A4 pagination.
 - Custom `\output` execution after pagination: each page is placed in box 255, the output routine runs with retained macro state, and boxes emitted by `\shipout` become final pages. Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
-- Materialized page boxes and basic `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, and `\unhcopy` support for output routines.
+- Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` with actual text metrics and group scope.
+- Node operations and extraction: `\lastskip`, `\lastkern`, `\lastpenalty`, `\lastnodetype`, `\unskip`, `\unkern`, `\unpenalty`, `\vadjust`, and horizontal/vertical `\leaders`, `\cleaders`, and `\xleaders`.
 - Parallel paragraph breaking for larger documents, deferred hyphenation, cached shaping, reusable workspaces, and a `mimalloc` CLI allocator.
 
 ### Fonts and XDV
@@ -89,6 +90,7 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - Inline and display math lists with TeX atom classes and spacing using `\thinmuskip`, `\medmuskip`, and `\thickmuskip`.
 - Math families assigned with `\textfont`, `\scriptfont`, and `\scriptscriptfont`; `\mathcode`, `\mathchardef`, `\delcode`, `\mathchoice`, and `\mathchar`.
 - Superscripts, subscripts, fractions, `\overline`, `\underline`, growing `\radical`, extensible delimiters, `\left`/`\right`/`\middle`, and accents via `\mathaccent`.
+- Materialized `\hbox`, `\vbox`, `\vtop`, and axis-centered `\vcenter` nodes inside inline or display formulas.
 - Large operators, limits modes, equation numbers, short/long display glue, and TFM math fontdimens without Computer Modern fallback constants.
 
 ## Loading Plain TeX
@@ -103,7 +105,7 @@ Hello, plain world!
 
 `\bye` expands to `\par\vfill\supereject\end`. The paginator fills the final page, seeds box 255, executes `\plainoutput`, and ships the headline, page body, and footline. `\eject`, custom `\headline` and `\footline` definitions, and simple custom `\output` routines work through the same path.
 
-The output pass currently runs after pre-pagination. It does not yet model the full asynchronous TeX page builder, insertions, marks, or every box-register operation.
+The output pass currently runs after pre-pagination. It does not yet model the full asynchronous TeX page builder or insertion/mark shipping.
 
 ## Hyphenation and Looseness
 
@@ -154,7 +156,7 @@ Display math centers a block on `\hsize`, supports `\eqno`/`\leqno`, and uses as
 
 `crates/rutex-primitives` records the 551 named primitives registered by an INITEX pdfTeX 1.40.29 baseline: 322 TeX82, 70 eTeX, and 159 pdfTeX extensions. Plain TeX and LaTeX macros are excluded.
 
-Current coverage is 112 `Supported`, 136 `Partial`, 9 `Internal`, and 294 `Missing`.
+Current coverage is 145 `Supported`, 122 `Partial`, 8 `Internal`, and 276 `Missing`.
 
 ```rust
 use rutex_primitives::{Coverage, lookup, summary};
@@ -164,7 +166,7 @@ assert_eq!(lookup("\\pdfoutput").unwrap().origin.to_string(), "pdfTeX");
 println!("{:?}", summary());
 ```
 
-Alignment environments, general box-register materialization, last-node extraction, asynchronous output insertions, remaining math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
+Alignment environments, marks/inserts, asynchronous page-builder state, remaining math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
 
 ## Development
 

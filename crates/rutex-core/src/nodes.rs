@@ -46,6 +46,28 @@ impl BoxKind {
     }
 }
 
+/// Alignment strategy used when repeating a box or rule inside leaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderKind {
+    /// Repeat from the leading edge, leaving excess at the end.
+    Leaders,
+    /// Center full copies and split excess space at both ends.
+    Cleaders,
+    /// Distribute excess space evenly between copies.
+    Xleaders,
+}
+
+/// A repeating box or rule controlled by adjustable glue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderNode {
+    /// Glue whose adjusted width is filled by the repeated pattern.
+    pub glue: OrderedGlue,
+    /// How leftover space is distributed between pattern copies.
+    pub kind: LeaderKind,
+    /// One copy of the repeated material.
+    pub pattern: Box<Node>,
+}
+
 /// A materialized box with its dimensions and child nodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxNode {
@@ -195,6 +217,8 @@ pub enum Node {
         /// Nodes emitted when no break occurs.
         no_break: Box<NodeList>,
     },
+    /// Repeating box or rule material.
+    Leader(Box<LeaderNode>),
     /// A driver-specific special instruction.
     Special(Vec<u8>),
 }
@@ -277,6 +301,15 @@ fn format_node_list(list: &NodeList, indent: usize, output: &mut String) {
                 format_node_list(post_break, indent + 2, output);
                 output.push_str(&format!("{padding}  no-break\n"));
                 format_node_list(no_break, indent + 2, output);
+            }
+            Node::Leader(leader) => {
+                output.push_str(&format!(
+                    "leader {:?} width={}sp stretch={}sp shrink={}sp\n",
+                    leader.kind,
+                    leader.glue.width.raw(),
+                    leader.glue.stretch.raw(),
+                    leader.glue.shrink.raw()
+                ));
             }
             Node::Special(bytes) => {
                 output.push_str(&format!("special {} bytes\n", bytes.len()));

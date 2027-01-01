@@ -4,7 +4,7 @@ use std::mem;
 
 use rustc_hash::FxHashMap;
 
-use crate::boxes::{HBox, HItem, Scaled, VItem};
+use crate::boxes::{HBox, HItem, LeaderKind, Scaled, VBox, VItem};
 use crate::fonts::{FontCatalog, FontId};
 use crate::layout::{Document, MARGIN, Page};
 use rutex_xdv::{Item, Rule, TextRun};
@@ -65,23 +65,14 @@ impl<'a> FontTable<'a> {
 
 fn xdv_page(page: &Page, fonts: &mut FontTable<'_>) -> Result<rutex_xdv::Page, Error> {
     let mut items = Vec::new();
-    let mut cursor_y = page.height - MARGIN;
-    for item in &page.content.items {
-        match item {
-            VItem::Glue(glue) => cursor_y = cursor_y - glue.width,
-            VItem::OrderedGlue(glue) => cursor_y = cursor_y - glue.width,
-            VItem::HBox(boxed) => {
-                let baseline = cursor_y - boxed.height;
-                collect_hbox(&mut items, fonts, boxed, MARGIN, baseline, page.height)?;
-                cursor_y = baseline - boxed.depth;
-            }
-            VItem::VBox(boxed) => {
-                collect_vbox_top(&mut items, fonts, boxed, MARGIN, cursor_y, page.height)?;
-                cursor_y = cursor_y - boxed.height - boxed.depth;
-            }
-            VItem::Penalty(_) => {}
-        }
-    }
+    let _ = collect_vbox_items(
+        &mut items,
+        fonts,
+        &page.content.items,
+        MARGIN,
+        page.height - MARGIN,
+        page.height,
+    )?;
     if let Some(folio) = &page.folio {
         let centered = MARGIN + Scaled::from_sp((page.content.width - folio.width).raw() / 2);
         collect_hbox(
@@ -239,6 +230,12 @@ fn collect_hbox(
                 )?;
                 x += *advance;
             }
+            HItem::Leader { glue, kind, boxed } => {
+                run.flush(items, fonts, baseline, page_height)?;
+                collect_hleader(items, fonts, boxed, *glue, *kind, x, baseline, page_height)?;
+                x += glue.width;
+            }
+            HItem::Adjustment(_) => {}
             HItem::Penalty(_) => {}
             HItem::Discretionary(_) => {
                 debug_assert!(false, "line breaking must materialize discretionary nodes");
@@ -251,15 +248,28 @@ fn collect_hbox(
 fn collect_vbox_top(
     items: &mut Vec<Item>,
     fonts: &mut FontTable<'_>,
-    boxed: &crate::boxes::VBox,
+    boxed: &VBox,
+    x: Scaled,
+    top: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    let _ = collect_vbox_items(items, fonts, &boxed.items, x, top, page_height)?;
+    Ok(())
+}
+
+fn collect_vbox_items(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    source: &[VItem],
     x: Scaled,
     mut top: Scaled,
     page_height: Scaled,
-) -> Result<(), Error> {
-    for item in &boxed.items {
+) -> Result<Scaled, Error> {
+    for item in source {
         match item {
             VItem::Glue(glue) => top = top - glue.width,
             VItem::OrderedGlue(glue) => top = top - glue.width,
+            VItem::Kern(width) => top = top - *width,
             VItem::HBox(line) => {
                 let baseline = top - line.height;
                 collect_hbox(items, fonts, line, x, baseline, page_height)?;
@@ -269,7 +279,248 @@ fn collect_vbox_top(
                 collect_vbox_top(items, fonts, inner, x, top, page_height)?;
                 top = top - inner.height - inner.depth;
             }
+            VItem::Rule {
+                width,
+                height,
+                depth,
+            } => {
+                draw_rule(items, x, top, *width, *height, *depth, page_height)?;
+                top = top - *height - *depth;
+            }
+            VItem::Positioned {
+                boxed,
+                x_offset,
+                shift,
+            } => match boxed.as_ref() {
+                VItem::HBox(line) => {
+                    let baseline = top - line.height + *shift;
+                    collect_hbox(items, fonts, line, x + *x_offset, baseline, page_height)?;
+                    top = top - line.height - line.depth;
+                }
+                VItem::VBox(inner) => {
+                    collect_vbox_top(
+                        items,
+                        fonts,
+                        inner,
+                        x + *x_offset,
+                        top + *shift,
+                        page_height,
+                    )?;
+                    top = top - inner.height - inner.depth;
+                }
+                VItem::Rule {
+                    width,
+                    height,
+                    depth,
+                } => {
+                    draw_rule(
+                        items,
+                        x + *x_offset,
+                        top + *shift,
+                        *width,
+                        *height,
+                        *depth,
+                        page_height,
+                    )?;
+                    top = top - *height - *depth;
+                }
+                _ => {
+                    let new_top = collect_vbox_items(
+                        items,
+                        fonts,
+                        std::slice::from_ref(boxed.as_ref()),
+                        x + *x_offset,
+                        top + *shift,
+                        page_height,
+                    )?;
+                    top = new_top - *shift;
+                }
+            },
+            VItem::Leader { glue, kind, boxed } => {
+                collect_vleader(items, fonts, boxed, *glue, *kind, x, top, page_height)?;
+                top = top - glue.width;
+            }
             VItem::Penalty(_) => {}
+        }
+    }
+    Ok(top)
+}
+
+fn draw_rule(
+    items: &mut Vec<Item>,
+    x: Scaled,
+    top: Scaled,
+    width: Scaled,
+    height: Scaled,
+    depth: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    let total_height = height + depth;
+    if width.raw() > 0 && total_height.raw() > 0 {
+        items.push(Item::Rule(Rule {
+            x: dimension(x)?,
+            y: dimension(page_height - top)?,
+            width: dimension(width)?,
+            height: dimension(total_height)?,
+        }));
+    }
+    Ok(())
+}
+
+fn draw_hpattern(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    pattern: &HItem,
+    x: Scaled,
+    baseline: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    match pattern {
+        HItem::Rule {
+            width,
+            height,
+            depth,
+        } => {
+            let total_height = *height + *depth;
+            if width.raw() > 0 && total_height.raw() > 0 {
+                items.push(Item::Rule(Rule {
+                    x: dimension(x)?,
+                    y: dimension(page_height - (baseline + *height))?,
+                    width: dimension(*width)?,
+                    height: dimension(total_height)?,
+                }));
+            }
+        }
+        HItem::Box {
+            boxed,
+            x_offset,
+            shift,
+            ..
+        } => collect_hbox(
+            items,
+            fonts,
+            boxed,
+            x + *x_offset,
+            baseline + *shift,
+            page_height,
+        )?,
+        HItem::VBox {
+            boxed,
+            x_offset,
+            shift,
+            ..
+        } => collect_vbox_top(
+            items,
+            fonts,
+            boxed,
+            x + *x_offset,
+            baseline + *shift + boxed.height,
+            page_height,
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn leader_starts(total: Scaled, pattern: Scaled, kind: LeaderKind) -> Vec<Scaled> {
+    if total <= Scaled::ZERO || pattern <= Scaled::ZERO {
+        return Vec::new();
+    }
+    let count = total.raw() / pattern.raw();
+    if count <= 0 {
+        return Vec::new();
+    }
+    let excess = total.raw() - count * pattern.raw();
+    match kind {
+        LeaderKind::Leaders => (0..count)
+            .map(|index| Scaled::from_sp(index * pattern.raw()))
+            .collect(),
+        LeaderKind::Cleaders => {
+            let pad = excess / 2;
+            (0..count)
+                .map(|index| Scaled::from_sp(pad + index * pattern.raw()))
+                .collect()
+        }
+        LeaderKind::Xleaders => {
+            let gap = excess / (count + 1);
+            (0..count)
+                .map(|index| Scaled::from_sp(gap + index * (pattern.raw() + gap)))
+                .collect()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_hleader(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    pattern: &HItem,
+    glue: crate::boxes::OrderedGlue,
+    kind: LeaderKind,
+    x: Scaled,
+    baseline: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    let pattern_width = pattern.width();
+    if let HItem::Rule {
+        width,
+        height,
+        depth,
+    } = pattern
+        && width.raw() == 0
+    {
+        return draw_rule(
+            items,
+            x,
+            baseline + *height,
+            glue.width,
+            *height,
+            *depth,
+            page_height,
+        );
+    }
+    for offset in leader_starts(glue.width, pattern_width, kind) {
+        draw_hpattern(items, fonts, pattern, x + offset, baseline, page_height)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_vleader(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    pattern: &VItem,
+    glue: crate::boxes::OrderedGlue,
+    kind: LeaderKind,
+    x: Scaled,
+    top: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    let pattern_height = match pattern {
+        VItem::HBox(line) => line.height + line.depth,
+        VItem::VBox(inner) => inner.height + inner.depth,
+        VItem::Rule { height, depth, .. } => *height + *depth,
+        VItem::Kern(width) => *width,
+        _ => Scaled::ZERO,
+    };
+    for offset in leader_starts(glue.width, pattern_height, kind) {
+        let start = top - offset;
+        match pattern {
+            VItem::HBox(line) => {
+                collect_hbox(items, fonts, line, x, start - line.height, page_height)?;
+            }
+            VItem::VBox(inner) => {
+                collect_vbox_top(items, fonts, inner, x, start, page_height)?;
+            }
+            VItem::Rule {
+                width,
+                height,
+                depth,
+            } => draw_rule(items, x, start, *width, *height, *depth, page_height)?,
+            VItem::Kern(width) => {
+                let _ = width;
+            }
+            _ => {}
         }
     }
     Ok(())

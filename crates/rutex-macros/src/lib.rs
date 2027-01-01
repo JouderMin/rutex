@@ -23,9 +23,10 @@ mod values;
 
 pub use error::{Error, Position, Result};
 pub use expand::{
-    BoxEvent, BoxSize, EquationNumber, EquationSide, Event, ExpansionSession, FontEvent, FontSpec,
-    GlueEvent, HyphenationExceptionEvent, HyphenationPatternsEvent, MathEvent, MathFontStyle,
-    MathFontTable, RuleEvent, SkewCharEvent, expand_into, expand_source, expand_source_in_dir,
+    BoxCapture, BoxDimensionField, BoxEvent, BoxSize, EquationNumber, EquationSide, Event,
+    ExpansionSession, FontEvent, FontSpec, GlueEvent, HyphenationExceptionEvent,
+    HyphenationPatternsEvent, KernAxis, MathEvent, MathFontStyle, MathFontTable, RemovedNodeKind,
+    RuleEvent, SkewCharEvent, expand_into, expand_source, expand_source_in_dir,
     expand_source_in_dir_into, expand_source_in_dir_with_session, expand_source_into,
 };
 pub use lexer::{Token, TokenKind, tokenize};

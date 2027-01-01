@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use rutex_core::{BoxKind, BoxNode, DiagnosticSink, Mode, ModeStack, Node, NodeList};
+use rutex_core::{BoxKind, BoxNode, DiagnosticSink, LeaderKind, Mode, ModeStack, Node, NodeList};
 
 use crate::error::{Error, Position, Result};
 use crate::hyphenation::normalize_exception;
@@ -588,6 +588,86 @@ pub struct RuleEvent {
     pub position: Position,
 }
 
+/// Shared slot used to return a materialized box from layout to expansion.
+///
+/// The macro pass creates a capture and places it in a box-building event.
+/// Layout fills it with the finished box before the sink call returns, so
+/// subsequent register dimension reads and node extraction observe the actual
+/// box rather than a source-token approximation.
+#[derive(Debug, Clone)]
+pub struct BoxCapture {
+    inner: Arc<Mutex<Option<BoxNode>>>,
+}
+
+impl BoxCapture {
+    /// Creates an empty capture slot.
+    pub fn empty() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Creates a capture initialized with an existing materialized box.
+    pub fn filled(node: BoxNode) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(node))),
+        }
+    }
+
+    /// Returns a copy of the captured box, if layout has filled the slot.
+    pub fn node(&self) -> Option<BoxNode> {
+        self.inner
+            .lock()
+            .expect("box capture lock is not poisoned")
+            .clone()
+    }
+
+    /// Stores the materialized box returned by layout.
+    #[doc(hidden)]
+    pub fn store(&self, node: BoxNode) {
+        *self.inner.lock().expect("box capture lock is not poisoned") = Some(node);
+    }
+}
+
+impl PartialEq for BoxCapture {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for BoxCapture {}
+
+/// Field of a box register modified by `\wd`, `\ht`, or `\dp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxDimensionField {
+    /// Box width.
+    Width,
+    /// Box height above the baseline.
+    Height,
+    /// Box depth below the baseline.
+    Depth,
+}
+
+/// Direction of an explicit horizontal or vertical kern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernAxis {
+    /// Horizontal spacing.
+    Horizontal,
+    /// Vertical spacing.
+    Vertical,
+}
+
+/// Node kind removed by `\unskip`, `\unkern`, or `\unpenalty`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovedNodeKind {
+    /// Adjustable glue, including leaders.
+    Glue,
+    /// Rigid kern.
+    Kern,
+    /// Break penalty.
+    Penalty,
+}
+
 /// Explicit horizontal or vertical glue emitted by a spacing primitive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlueEvent {
@@ -622,8 +702,28 @@ pub enum Event {
     BeginBox(Box<BoxEvent>),
     /// Finishes the innermost box and appends it to its parent list.
     EndBox,
+    /// Binds a capture slot and optional register target to the current box.
+    CaptureCurrentBox {
+        /// Shared slot filled when layout closes the box.
+        capture: BoxCapture,
+        /// Optional box register receiving the completed box instead of the list.
+        register: Option<u8>,
+        /// Whether a register assignment bypasses group restoration.
+        global: bool,
+        /// Whether to return the captured box without appending it to a list.
+        detached: bool,
+    },
     /// A filled rule in the current list.
     Rule(Box<RuleEvent>),
+    /// A filled rule placed in a vertical list.
+    VerticalRule(Box<RuleEvent>),
+    /// Rigid horizontal or vertical spacing.
+    Kern {
+        /// Kern amount.
+        value: Scaled,
+        /// List orientation receiving the kern.
+        axis: KernAxis,
+    },
     /// Explicit horizontal or vertical glue.
     Glue(Box<GlueEvent>),
     /// Break cost in the current horizontal or vertical list.
@@ -635,6 +735,80 @@ pub enum Event {
     },
     /// A complete box moved from a box register into the current list.
     MaterializedBox(Box<BoxNode>),
+    /// Inserts, copies, or clears a materialized box register.
+    UseBoxRegister {
+        /// Box register being used.
+        index: u8,
+        /// Whether the source register becomes void.
+        clear: bool,
+        /// Whether to insert the register's children instead of the box itself.
+        unbox: bool,
+        /// Whether clearing bypasses group restoration.
+        global: bool,
+    },
+    /// Copies one materialized box register into another.
+    CopyBoxRegister {
+        /// Destination register.
+        target: u8,
+        /// Source register.
+        source: u8,
+        /// Whether the source remains intact.
+        copy: bool,
+        /// Whether the assignments bypass group restoration.
+        global: bool,
+    },
+    /// Splits a vertical box register at a target height.
+    SplitBoxRegister {
+        /// Register supplying the vertical box and receiving its remainder.
+        source: u8,
+        /// Register receiving the split-off top part.
+        target: u8,
+        /// Requested height of the top part.
+        height: Scaled,
+        /// Slot filled with the materialized top part.
+        top: BoxCapture,
+        /// Slot filled with the materialized remainder, when nonempty.
+        bottom: BoxCapture,
+        /// Whether assignments bypass group restoration.
+        global: bool,
+    },
+    /// Removes the last box from the current list and captures it.
+    TakeLastBox(Box<BoxCapture>),
+    /// Stores a previously captured box into a box register.
+    AssignCapturedBox {
+        /// Destination box register.
+        index: u8,
+        /// Captured materialized box.
+        capture: BoxCapture,
+        /// Whether the assignment bypasses group restoration.
+        global: bool,
+    },
+    /// Removes the last node of the requested kind from the current list.
+    RemoveLastNode(RemovedNodeKind),
+    /// Removes the last box, glue, kern, or penalty as a group assignment?
+    SetBoxDimension {
+        /// Box register being changed.
+        index: u8,
+        /// Dimension field being assigned.
+        field: BoxDimensionField,
+        /// New value.
+        value: Scaled,
+        /// Whether the assignment bypasses group restoration.
+        global: bool,
+    },
+    /// Applies a horizontal or vertical displacement to the next box.
+    SetNextBoxMotion {
+        /// Horizontal displacement, positive to the right.
+        x_offset: Scaled,
+        /// Vertical displacement, positive upward.
+        shift: Scaled,
+    },
+    /// Captures the next box or rule as a leaders pattern.
+    BeginLeader(LeaderKind),
+    /// Completes a leaders pattern with its adjustable glue.
+    EndLeader(Box<OrderedGlue>),
+    /// Attaches a materialized vertical adjustment box to the current line.
+    Adjustment(Box<BoxNode>),
     /// Child nodes inserted directly when a box register is unboxed.
     MaterializedNodes {
         /// Nodes copied from the unboxed register.
@@ -684,6 +858,8 @@ pub enum Event {
     SetLineSkipLimit(Scaled),
     /// Sets the extra horizontal space appended to scripts.
     SetScriptSpace(Scaled),
+    /// Sets the maximum depth retained by constructed boxes.
+    SetBoxMaxDepth(Scaled),
     /// Sets the space used for null math delimiters and fractions.
     SetNullDelimiterSpace(Scaled),
     /// Sets the shortfall allowed when sizing delimiters.
@@ -960,6 +1136,63 @@ impl StoredBox {
     }
 }
 
+#[derive(Debug, Clone)]
+enum LastNode {
+    Glyph,
+    Glue(OrderedGlue),
+    Kern(Scaled),
+    Penalty(i32),
+    Rule,
+    Box(BoxNode),
+    Other(i32),
+}
+
+impl LastNode {
+    fn from_node(node: &Node) -> Self {
+        match node {
+            Node::Glyph(_) | Node::Character(_) | Node::Space | Node::SpaceFactor(_) => Self::Glyph,
+            Node::Glue(glue) => Self::Glue(OrderedGlue::from_glue(*glue)),
+            Node::OrderedGlue(glue) => Self::Glue(*glue),
+            Node::Kern(width) => Self::Kern(*width),
+            Node::Penalty(value) => Self::Penalty(*value),
+            Node::Rule { .. } => Self::Rule,
+            Node::Box(boxed) => Self::Box((**boxed).clone()),
+            Node::Leader(leader) => Self::Glue(leader.glue),
+            Node::Discretionary { .. } => Self::Other(7),
+            Node::Mark { .. } => Self::Other(4),
+            Node::Insert { .. } => Self::Other(3),
+            Node::Adjustment(_) => Self::Other(5),
+            Node::Special(_) => Self::Other(8),
+        }
+    }
+
+    fn node_type(&self) -> i32 {
+        match self {
+            Self::Box(boxed) if boxed.kind.is_horizontal() => 0,
+            Self::Box(_) => 1,
+            Self::Rule => 2,
+            Self::Glyph => 6,
+            Self::Glue(_) => 9,
+            Self::Kern(_) => 10,
+            Self::Penalty(_) => 11,
+            Self::Other(value) => *value,
+        }
+    }
+}
+
+fn empty_box_node() -> BoxNode {
+    BoxNode {
+        kind: BoxKind::Horizontal,
+        width: Scaled::ZERO,
+        height: Scaled::ZERO,
+        depth: Scaled::ZERO,
+        shift: Scaled::ZERO,
+        x_offset: Scaled::ZERO,
+        advance: Scaled::ZERO,
+        list: NodeList::new(),
+    }
+}
+
 struct GroupFrame {
     bindings: Vec<(String, Option<Binding>)>,
     registers: Vec<(RegisterSlot, RegisterValue)>,
@@ -1007,14 +1240,7 @@ enum AssignmentTarget {
     MuSkip(MuSkipKind),
     Parameter(Parameter),
     Extra(ExtraParameter),
-    BoxDimension { index: u8, field: BoxDimension },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoxDimension {
-    Width,
-    Height,
-    Depth,
+    BoxDimension { index: u8, field: BoxDimensionField },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1053,6 +1279,7 @@ struct ExpansionState {
     condition_stack: Vec<BranchState>,
     definition_depth: usize,
     current_mode: Mode,
+    node_lists: Vec<Vec<LastNode>>,
 }
 
 impl ExpansionState {
@@ -1111,7 +1338,46 @@ impl ExpansionState {
             condition_stack: Vec::new(),
             definition_depth: 0,
             current_mode: Mode::Vertical,
+            node_lists: vec![Vec::new()],
         }
+    }
+
+    fn current_nodes_mut(&mut self) -> &mut Vec<LastNode> {
+        self.node_lists
+            .last_mut()
+            .expect("the execution list stack is never empty")
+    }
+
+    fn push_node(&mut self, node: LastNode) {
+        self.current_nodes_mut().push(node);
+    }
+
+    fn last_node(&self) -> Option<&LastNode> {
+        self.node_lists.last().and_then(|nodes| nodes.last())
+    }
+
+    fn begin_node_list(&mut self) {
+        self.node_lists.push(Vec::new());
+    }
+
+    fn end_node_list(&mut self, boxed: Option<BoxNode>) {
+        if self.node_lists.len() > 1 {
+            self.node_lists.pop();
+        }
+        self.push_node(LastNode::Box(boxed.unwrap_or_else(empty_box_node)));
+    }
+
+    fn reset_current_nodes(&mut self) {
+        self.current_nodes_mut().clear();
+    }
+
+    fn replace_current_nodes_from_box(&mut self, boxed: &BoxNode) {
+        *self.current_nodes_mut() = boxed
+            .list
+            .as_slice()
+            .iter()
+            .map(LastNode::from_node)
+            .collect();
     }
 
     fn enter_group(&mut self) {
@@ -1215,6 +1481,24 @@ struct OpenBox {
     group_depth: usize,
     position: Position,
     shipout: bool,
+    capture: BoxCapture,
+    setbox: Option<PendingSetBox>,
+    leader: Option<LeaderKind>,
+    return_to_math: bool,
+    return_adjustment: bool,
+}
+
+struct SuspendedMath {
+    state: MathState,
+    kind: BoxKind,
+}
+
+struct PendingSetBox {
+    index: u8,
+    placeholder: StoredBox,
+    capture: BoxCapture,
+    global: bool,
+    after_assignment: Option<Token>,
 }
 
 struct Expansion {
@@ -1426,6 +1710,10 @@ fn expand_tokens(
     let mut immediate_prefix = false;
     let mut ended_by_bye = false;
     let mut shipout_pending = false;
+    let mut pending_setbox: Option<PendingSetBox> = None;
+    let mut pending_motion: Option<(Scaled, Scaled)> = None;
+    let mut pending_leader: Option<LeaderKind> = None;
+    let mut suspended_math: Vec<SuspendedMath> = Vec::new();
     let mut modes = ModeStack::new();
     let mut open_boxes: Vec<OpenBox> = Vec::new();
     let mut after_assignment: Option<Token> = None;
@@ -1641,16 +1929,23 @@ fn expand_tokens(
             TokenKind::Character(character) => {
                 enter_horizontal_mode(&mut modes, state);
                 note_character_space_factor(state, character);
+                state.push_node(LastNode::Glyph);
                 sink(Event::Character(character))?;
             }
             TokenKind::Space => {
                 if !modes.top().is_vertical() {
+                    state.push_node(LastNode::Glue(OrderedGlue::fixed(Scaled::ZERO)));
                     sink(Event::SpaceFactor(current_space_factor(state)))?;
                     reset_space_factor(state);
                 }
             }
             TokenKind::Paragraph => {
+                let entered_paragraph = modes.top() == Mode::Horizontal;
                 finish_horizontal_mode(&mut modes, state, sink)?;
+                if entered_paragraph {
+                    state.reset_current_nodes();
+                    state.push_node(LastNode::Box(empty_box_node()));
+                }
             }
             TokenKind::BeginGroup => {
                 group_positions.push(token.position);
@@ -1666,23 +1961,67 @@ fn expand_tokens(
                 let closes_box = open_boxes
                     .last()
                     .is_some_and(|open| open.group_depth == group_depth);
-                let mut closes_shipout = false;
+                let mut closed_box = None;
                 if closes_box {
                     finish_horizontal_mode(&mut modes, state, sink)?;
                     modes.pop();
                     sink(Event::EndBox)?;
-                    closes_shipout = open_boxes.pop().is_some_and(|open| open.shipout);
+                    closed_box = open_boxes.pop();
                 }
                 let aftergroup = state.leave_group();
                 input.leave_group();
                 sink(Event::EndGroup)?;
-                if closes_box {
-                    if closes_shipout {
-                        sink(Event::EndShipout)?;
+                let mut trailing = aftergroup;
+                if let Some(open) = closed_box {
+                    let materialized = open.capture.node();
+                    if open.return_adjustment {
+                        let node = materialized.unwrap_or_else(empty_box_node);
+                        sink(Event::Adjustment(Box::new(node)))?;
+                        state.push_node(LastNode::Other(5));
+                    } else if open.return_to_math {
+                        let suspended = suspended_math
+                            .pop()
+                            .expect("a math box has matching suspended math state");
+                        let mut outer = suspended.state;
+                        let node = materialized.unwrap_or_else(empty_box_node);
+                        outer
+                            .frames
+                            .last_mut()
+                            .expect("suspended math frame exists")
+                            .list
+                            .nodes
+                            .push(rutex_math::MathNode::Box {
+                                boxed: node,
+                                class: rutex_math::AtomClass::Ord,
+                                vertical_center: suspended.kind == BoxKind::VerticalCenter,
+                            });
+                        math = Some(outer);
+                        state.current_mode = modes.top();
+                    } else {
+                        state.end_node_list(materialized.clone());
+                        if open.leader.is_some() {
+                            state.current_nodes_mut().pop();
+                            let glue =
+                                scan_leader_glue(&mut input, state, expansions, token.position)?;
+                            sink(Event::EndLeader(Box::new(glue)))?;
+                            state.push_node(LastNode::Glue(glue));
+                        }
+                        if open.shipout {
+                            sink(Event::EndShipout)?;
+                        }
+                        if let Some(pending) = open.setbox {
+                            let stored = materialized
+                                .map(StoredBox::from_node)
+                                .unwrap_or(pending.placeholder);
+                            write_box_register(state, pending.index, Some(stored), pending.global);
+                            if let Some(after) = pending.after_assignment {
+                                trailing.push(after);
+                            }
+                        }
                     }
                     reset_space_factor(state);
                 }
-                push_tokens_front(&mut input, aftergroup, token.position)?;
+                push_tokens_front(&mut input, trailing, token.position)?;
             }
             TokenKind::ControlSymbol(symbol) => {
                 let event = symbol_event(symbol, token.position, current_space_factor(state))?;
@@ -1695,6 +2034,7 @@ fn expand_tokens(
                     Event::Space | Event::SpaceFactor(_) => reset_space_factor(state),
                     _ => {}
                 }
+                note_event_node(state, &event);
                 sink(event)?;
             }
             TokenKind::Superscript | TokenKind::Subscript => {
@@ -1733,6 +2073,7 @@ fn expand_tokens(
                     } else {
                         enter_horizontal_mode(&mut modes, state);
                         note_character_space_factor(state, character);
+                        state.push_node(LastNode::Glyph);
                         sink(Event::Character(character))?;
                     }
                     continue;
@@ -1772,6 +2113,7 @@ fn expand_tokens(
                             Event::Space | Event::SpaceFactor(_) => reset_space_factor(state),
                             _ => {}
                         }
+                        note_event_node(state, &event);
                         sink(event)?;
                     }
                     continue;
@@ -2419,6 +2761,79 @@ fn expand_tokens(
                 }
 
                 if math.is_some()
+                    && matches!(
+                        primitive_name.as_str(),
+                        "hbox" | "vbox" | "vtop" | "vcenter"
+                    )
+                {
+                    let kind = match primitive_name.as_str() {
+                        "hbox" => BoxKind::Horizontal,
+                        "vbox" => BoxKind::Vertical,
+                        "vtop" => BoxKind::VerticalTop,
+                        "vcenter" => BoxKind::VerticalCenter,
+                        _ => unreachable!(),
+                    };
+                    let size = parse_box_size(
+                        &mut input,
+                        state,
+                        expansions,
+                        &primitive_name,
+                        token.position,
+                    )?;
+                    skip_scanned_spaces(&mut input, state, expansions, token.position)?;
+                    expand_front(&mut input, state, expansions, token.position)?;
+                    let opening = input.pop_front().ok_or_else(|| {
+                        Error::at(
+                            format!("\\{primitive_name} requires a braced box body"),
+                            token.position,
+                        )
+                    })?;
+                    if opening.kind != TokenKind::BeginGroup {
+                        return Err(Error::at(
+                            format!("\\{primitive_name} requires a braced box body"),
+                            opening.position,
+                        ));
+                    }
+                    let outer = math.take().expect("math mode is active");
+                    let capture = BoxCapture::empty();
+                    group_positions.push(opening.position);
+                    state.enter_group();
+                    reset_space_factor(state);
+                    input.enter_group();
+                    sink(Event::BeginGroup)?;
+                    sink(Event::BeginBox(Box::new(BoxEvent {
+                        kind,
+                        size,
+                        inline: false,
+                        position: token.position,
+                    })))?;
+                    sink(Event::CaptureCurrentBox {
+                        capture: capture.clone(),
+                        register: None,
+                        global: false,
+                        detached: true,
+                    })?;
+                    modes.push(match kind {
+                        BoxKind::Horizontal => Mode::RestrictedHorizontal,
+                        BoxKind::Vertical | BoxKind::VerticalTop | BoxKind::VerticalCenter => {
+                            Mode::InternalVertical
+                        }
+                    });
+                    open_boxes.push(OpenBox {
+                        group_depth: group_positions.len(),
+                        position: token.position,
+                        shipout: false,
+                        capture: capture.clone(),
+                        setbox: None,
+                        leader: None,
+                        return_to_math: true,
+                        return_adjustment: false,
+                    });
+                    suspended_math.push(SuspendedMath { state: outer, kind });
+                    continue;
+                }
+
+                if math.is_some()
                     && !matches!(
                         primitive_name.as_str(),
                         "relax"
@@ -2837,16 +3252,172 @@ fn expand_tokens(
                         )?;
                         skip_assignment_prefix(&mut input);
                         reset_space_factor(state);
-                        let boxed = parse_box_spec(&mut input, state, expansions, token.position)?;
+                        expand_front(&mut input, state, expansions, token.position)?;
+                        let binding = match input.front() {
+                            Some(Token {
+                                kind: TokenKind::ControlWord(name),
+                                ..
+                            }) => effective_binding(name, &state.bindings),
+                            _ => Binding::Undefined,
+                        };
+                        match binding {
+                            Binding::Builtin(target)
+                                if matches!(target.as_str(), "hbox" | "vbox" | "vtop") =>
+                            {
+                                let mut probe = input.clone();
+                                let mut probe_expansions = 0;
+                                let placeholder = parse_box_spec(
+                                    &mut probe,
+                                    state,
+                                    &mut probe_expansions,
+                                    token.position,
+                                )?;
+                                pending_setbox = Some(PendingSetBox {
+                                    index,
+                                    placeholder,
+                                    capture: BoxCapture::empty(),
+                                    global,
+                                    after_assignment: after_assignment.take(),
+                                });
+                            }
+                            Binding::Builtin(target)
+                                if matches!(target.as_str(), "box" | "copy") =>
+                            {
+                                let _ = input.pop_front();
+                                let source = scan_register_index(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    &target,
+                                    token.position,
+                                )?;
+                                let copy = target == "copy";
+                                let stored = state.boxes[usize::from(source)].clone();
+                                if !copy {
+                                    write_box_register(state, source, None, global);
+                                }
+                                write_box_register(state, index, stored, global);
+                                sink(Event::CopyBoxRegister {
+                                    target: index,
+                                    source,
+                                    copy,
+                                    global,
+                                })?;
+                                complete_assignment(
+                                    &mut input,
+                                    &mut after_assignment,
+                                    token.position,
+                                )?;
+                            }
+                            Binding::Builtin(target) if target == "lastbox" => {
+                                let _ = input.pop_front();
+                                let capture = BoxCapture::empty();
+                                sink(Event::TakeLastBox(Box::new(capture.clone())))?;
+                                sink(Event::AssignCapturedBox {
+                                    index,
+                                    capture: capture.clone(),
+                                    global,
+                                })?;
+                                let fallback = match state.last_node().cloned() {
+                                    Some(LastNode::Box(boxed)) => {
+                                        state.current_nodes_mut().pop();
+                                        Some(boxed)
+                                    }
+                                    _ => None,
+                                };
+                                let node = capture.node().or(fallback);
+                                write_box_register(
+                                    state,
+                                    index,
+                                    node.map(StoredBox::from_node),
+                                    global,
+                                );
+                                complete_assignment(
+                                    &mut input,
+                                    &mut after_assignment,
+                                    token.position,
+                                )?;
+                            }
+                            Binding::Builtin(target) if target == "vsplit" => {
+                                let _ = input.pop_front();
+                                let source = scan_register_index(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    "vsplit",
+                                    token.position,
+                                )?;
+                                if !consume_keyword_if_present(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    "to",
+                                    token.position,
+                                )? {
+                                    return Err(Error::at(
+                                        "expected 'to' after the \\vsplit box register",
+                                        token.position,
+                                    ));
+                                }
+                                let height = scan_dimension(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    "vsplit",
+                                    token.position,
+                                )?;
+                                if height < Scaled::ZERO {
+                                    return Err(Error::at(
+                                        "\\vsplit height must not be negative",
+                                        token.position,
+                                    ));
+                                }
+                                let top = BoxCapture::empty();
+                                let bottom = BoxCapture::empty();
+                                sink(Event::SplitBoxRegister {
+                                    source,
+                                    target: index,
+                                    height,
+                                    top: top.clone(),
+                                    bottom: bottom.clone(),
+                                    global,
+                                })?;
+                                write_box_register(
+                                    state,
+                                    index,
+                                    top.node().map(StoredBox::from_node),
+                                    global,
+                                );
+                                write_box_register(
+                                    state,
+                                    source,
+                                    bottom.node().map(StoredBox::from_node),
+                                    global,
+                                );
+                                complete_assignment(
+                                    &mut input,
+                                    &mut after_assignment,
+                                    token.position,
+                                )?;
+                            }
+                            _ => {
+                                let boxed =
+                                    parse_box_spec(&mut input, state, expansions, token.position)?;
+                                write_box_register(state, index, Some(boxed), global);
+                                complete_assignment(
+                                    &mut input,
+                                    &mut after_assignment,
+                                    token.position,
+                                )?;
+                            }
+                        }
                         reset_space_factor(state);
-                        write_box_register(state, index, Some(boxed), global);
-                        complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     }
                     "wd" | "ht" | "dp" => {
                         let field = match primitive_name.as_str() {
-                            "wd" => BoxDimension::Width,
-                            "ht" => BoxDimension::Height,
-                            "dp" => BoxDimension::Depth,
+                            "wd" => BoxDimensionField::Width,
+                            "ht" => BoxDimensionField::Height,
+                            "dp" => BoxDimensionField::Depth,
                             _ => unreachable!(),
                         };
                         let index = scan_register_index(
@@ -2865,6 +3436,12 @@ fn expand_tokens(
                             token.position,
                         )?;
                         write_box_dimension(state, index, field, value, global);
+                        sink(Event::SetBoxDimension {
+                            index,
+                            field,
+                            value,
+                            global,
+                        })?;
                         complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     }
                     "message" => {
@@ -2948,6 +3525,15 @@ fn expand_tokens(
                             &primitive_name,
                             token.position,
                         )?;
+                        let unbox = matches!(
+                            primitive_name.as_str(),
+                            "unvbox" | "unhbox" | "unvcopy" | "unhcopy"
+                        );
+                        let horizontal_unbox =
+                            matches!(primitive_name.as_str(), "unhbox" | "unhcopy");
+                        if horizontal_unbox {
+                            enter_horizontal_mode(&mut modes, state);
+                        }
                         let stored = state.boxes[usize::from(index)].clone();
                         let Some(stored) = stored else {
                             if shipout_pending {
@@ -2956,12 +3542,14 @@ fn expand_tokens(
                                     token.position,
                                 ));
                             }
+                            if pending_leader.is_some() {
+                                return Err(Error::at(
+                                    "leaders cannot use a void box register",
+                                    token.position,
+                                ));
+                            }
                             continue;
                         };
-                        let unbox = matches!(
-                            primitive_name.as_str(),
-                            "unvbox" | "unhbox" | "unvcopy" | "unhcopy"
-                        );
                         if unbox && shipout_pending {
                             return Err(Error::at(
                                 "\\shipout requires a box, not an unboxing command",
@@ -2974,9 +3562,7 @@ fn expand_tokens(
                         }
                         let node = stored.to_node();
                         if unbox {
-                            let horizontal =
-                                matches!(primitive_name.as_str(), "unhbox" | "unhcopy");
-                            if node.kind.is_horizontal() != horizontal {
+                            if node.kind.is_horizontal() != horizontal_unbox {
                                 return Err(Error::at(
                                     format!(
                                         "\\{primitive_name} cannot unbox a {} box",
@@ -2989,18 +3575,43 @@ fn expand_tokens(
                                     token.position,
                                 ));
                             }
-                            sink(Event::MaterializedNodes {
-                                nodes: Box::new(node.list),
-                                horizontal,
+                            if let Some((x_offset, shift)) = pending_motion.take() {
+                                sink(Event::SetNextBoxMotion { x_offset, shift })?;
+                            }
+                            sink(Event::UseBoxRegister {
+                                index,
+                                clear: !copy,
+                                unbox: true,
+                                global,
                             })?;
+                            state.replace_current_nodes_from_box(&node);
                         } else {
                             let shipout = std::mem::take(&mut shipout_pending);
                             if shipout {
                                 sink(Event::BeginShipout)?;
                             }
-                            sink(Event::MaterializedBox(Box::new(node)))?;
+                            if let Some((x_offset, shift)) = pending_motion.take() {
+                                sink(Event::SetNextBoxMotion { x_offset, shift })?;
+                            }
+                            sink(Event::UseBoxRegister {
+                                index,
+                                clear: !copy,
+                                unbox: false,
+                                global,
+                            })?;
+                            state.push_node(LastNode::Box(node.clone()));
                             if shipout {
                                 sink(Event::EndShipout)?;
+                            }
+                            if let Some(_kind) = pending_leader.take() {
+                                let glue = scan_leader_glue(
+                                    &mut input,
+                                    state,
+                                    expansions,
+                                    token.position,
+                                )?;
+                                sink(Event::EndLeader(Box::new(glue)))?;
+                                state.push_node(LastNode::Glue(glue));
                             }
                         }
                     }
@@ -3040,8 +3651,19 @@ fn expand_tokens(
                         if shipout {
                             sink(Event::BeginShipout)?;
                         }
+                        if let Some((x_offset, shift)) = pending_motion.take() {
+                            sink(Event::SetNextBoxMotion { x_offset, shift })?;
+                        }
+                        let setbox = pending_setbox.take();
+                        let capture = setbox
+                            .as_ref()
+                            .map_or_else(BoxCapture::empty, |pending| pending.capture.clone());
+                        let leader = pending_leader.take();
+                        let register = setbox.as_ref().map(|pending| pending.index);
+                        let register_global = setbox.as_ref().is_some_and(|pending| pending.global);
                         group_positions.push(opening.position);
                         state.enter_group();
+                        state.begin_node_list();
                         reset_space_factor(state);
                         input.enter_group();
                         sink(Event::BeginGroup)?;
@@ -3051,6 +3673,12 @@ fn expand_tokens(
                             inline,
                             position: token.position,
                         })))?;
+                        sink(Event::CaptureCurrentBox {
+                            capture: capture.clone(),
+                            register,
+                            global: register_global,
+                            detached: false,
+                        })?;
                         modes.push(match kind {
                             BoxKind::Horizontal => Mode::RestrictedHorizontal,
                             BoxKind::Vertical | BoxKind::VerticalTop | BoxKind::VerticalCenter => {
@@ -3061,23 +3689,179 @@ fn expand_tokens(
                             group_depth: group_positions.len(),
                             position: token.position,
                             shipout,
+                            capture,
+                            setbox,
+                            leader,
+                            return_to_math: false,
+                            return_adjustment: false,
                         });
                     }
                     "vrule" | "hrule" => {
-                        let (width, height, depth) = parse_rule_spec(
+                        let (mut width, height, depth) = parse_rule_spec(
                             &mut input,
                             state,
                             expansions,
                             primitive_name == "hrule",
                             token.position,
                         )?;
-                        enter_horizontal_mode(&mut modes, state);
-                        sink(Event::Rule(Box::new(RuleEvent {
+                        if pending_leader.is_some() && primitive_name == "hrule" {
+                            width = Scaled::ZERO;
+                        }
+                        let vertical = modes.top().is_vertical() && primitive_name == "hrule";
+                        if !vertical {
+                            enter_horizontal_mode(&mut modes, state);
+                        }
+                        let event = RuleEvent {
                             width,
                             height,
                             depth,
                             position: token.position,
+                        };
+                        if vertical {
+                            sink(Event::VerticalRule(Box::new(event)))?;
+                        } else {
+                            sink(Event::Rule(Box::new(event)))?;
+                        }
+                        if pending_leader.take().is_some() {
+                            let glue =
+                                scan_leader_glue(&mut input, state, expansions, token.position)?;
+                            sink(Event::EndLeader(Box::new(glue)))?;
+                            state.push_node(LastNode::Glue(glue));
+                        } else {
+                            state.push_node(LastNode::Rule);
+                        }
+                    }
+                    "kern" => {
+                        let value =
+                            scan_dimension(&mut input, state, expansions, "kern", token.position)?;
+                        let axis = if modes.top().is_vertical() {
+                            KernAxis::Vertical
+                        } else {
+                            KernAxis::Horizontal
+                        };
+                        state.push_node(LastNode::Kern(value));
+                        sink(Event::Kern { value, axis })?;
+                    }
+                    "vadjust" => {
+                        enter_horizontal_mode(&mut modes, state);
+                        skip_scanned_spaces(&mut input, state, expansions, token.position)?;
+                        expand_front(&mut input, state, expansions, token.position)?;
+                        let opening = input.pop_front().ok_or_else(|| {
+                            Error::at(
+                                "\\vadjust requires a braced adjustment list",
+                                token.position,
+                            )
+                        })?;
+                        if opening.kind != TokenKind::BeginGroup {
+                            return Err(Error::at(
+                                "\\vadjust requires a braced adjustment list",
+                                opening.position,
+                            ));
+                        }
+                        let capture = BoxCapture::empty();
+                        group_positions.push(opening.position);
+                        state.enter_group();
+                        reset_space_factor(state);
+                        input.enter_group();
+                        sink(Event::BeginGroup)?;
+                        sink(Event::BeginBox(Box::new(BoxEvent {
+                            kind: BoxKind::Vertical,
+                            size: None,
+                            inline: false,
+                            position: token.position,
                         })))?;
+                        sink(Event::CaptureCurrentBox {
+                            capture: capture.clone(),
+                            register: None,
+                            global: false,
+                            detached: true,
+                        })?;
+                        modes.push(Mode::InternalVertical);
+                        open_boxes.push(OpenBox {
+                            group_depth: group_positions.len(),
+                            position: token.position,
+                            shipout: false,
+                            capture,
+                            setbox: None,
+                            leader: None,
+                            return_to_math: false,
+                            return_adjustment: true,
+                        });
+                    }
+                    "raise" | "lower" | "moveleft" | "moveright" => {
+                        let amount = scan_dimension(
+                            &mut input,
+                            state,
+                            expansions,
+                            &primitive_name,
+                            token.position,
+                        )?;
+                        let (x_offset, shift) = match primitive_name.as_str() {
+                            "raise" => {
+                                enter_horizontal_mode(&mut modes, state);
+                                (Scaled::ZERO, amount)
+                            }
+                            "lower" => {
+                                enter_horizontal_mode(&mut modes, state);
+                                (Scaled::ZERO, -amount)
+                            }
+                            "moveleft" => {
+                                if modes.top().is_horizontal() {
+                                    return Err(Error::at(
+                                        "\\moveleft is only allowed in vertical mode",
+                                        token.position,
+                                    ));
+                                }
+                                (-amount, Scaled::ZERO)
+                            }
+                            "moveright" => {
+                                if modes.top().is_horizontal() {
+                                    return Err(Error::at(
+                                        "\\moveright is only allowed in vertical mode",
+                                        token.position,
+                                    ));
+                                }
+                                (amount, Scaled::ZERO)
+                            }
+                            _ => unreachable!(),
+                        };
+                        pending_motion = Some((x_offset, shift));
+                    }
+                    "leaders" | "cleaders" | "xleaders" => {
+                        let kind = match primitive_name.as_str() {
+                            "leaders" => LeaderKind::Leaders,
+                            "cleaders" => LeaderKind::Cleaders,
+                            "xleaders" => LeaderKind::Xleaders,
+                            _ => unreachable!(),
+                        };
+                        sink(Event::BeginLeader(kind))?;
+                        pending_leader = Some(kind);
+                    }
+                    "unskip" | "unkern" | "unpenalty" => {
+                        let remove = match (&primitive_name[2..], state.last_node()) {
+                            ("skip", Some(LastNode::Glue(_))) => Some((RemovedNodeKind::Glue, 9)),
+                            ("kern", Some(LastNode::Kern(_))) => Some((RemovedNodeKind::Kern, 10)),
+                            ("penalty", Some(LastNode::Penalty(_))) => {
+                                Some((RemovedNodeKind::Penalty, 11))
+                            }
+                            _ => None,
+                        };
+                        if let Some((kind, _)) = remove {
+                            state.current_nodes_mut().pop();
+                            sink(Event::RemoveLastNode(kind))?;
+                        }
+                    }
+                    "lastbox" => {
+                        return Err(Error::at(
+                            "\\lastbox can only be used as the source of \\setbox",
+                            token.position,
+                        ));
+                    }
+                    "vsplit" => {
+                        return Err(Error::at(
+                            "\\vsplit can only be used as the source of \\setbox",
+                            token.position,
+                        ));
                     }
                     "hskip" | "hfil" | "hfill" | "hfilneg" | "hss" => {
                         let glue = scan_horizontal_glue(
@@ -3092,6 +3876,7 @@ fn expand_tokens(
                             glue,
                             vertical: false,
                         })))?;
+                        state.push_node(LastNode::Glue(glue));
                     }
                     "vskip" | "vfil" | "vfill" | "vfilneg" | "vss" => {
                         let glue = scan_vertical_glue(
@@ -3106,6 +3891,7 @@ fn expand_tokens(
                             glue,
                             vertical: true,
                         })))?;
+                        state.push_node(LastNode::Glue(glue));
                     }
                     "penalty" => {
                         let value =
@@ -3120,6 +3906,7 @@ fn expand_tokens(
                             value,
                             vertical: modes.top().is_vertical(),
                         })?;
+                        state.push_node(LastNode::Penalty(value));
                     }
                     "showlists" => {
                         sink(Event::ShowLists {
@@ -3304,6 +4091,53 @@ fn scan_vertical_glue(
     }
 }
 
+fn scan_leader_glue(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    position: Position,
+) -> Result<OrderedGlue> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    expand_front(input, state, expansions, position)?;
+    if let Some(Token {
+        kind: TokenKind::ControlWord(name),
+        ..
+    }) = input.front()
+        && let Binding::Builtin(target) = effective_binding(name, &state.bindings)
+    {
+        let glue = match target.as_str() {
+            "hfil" | "vfil" => Some(infinite_glue(
+                GlueOrder::Fil,
+                Scaled::from_sp(SP_PER_POINT),
+                GlueOrder::Normal,
+            )),
+            "hfill" | "vfill" => Some(infinite_glue(
+                GlueOrder::Fill,
+                Scaled::from_sp(SP_PER_POINT),
+                GlueOrder::Normal,
+            )),
+            "hfilneg" | "vfilneg" => Some(infinite_glue(
+                GlueOrder::Fil,
+                -Scaled::from_sp(SP_PER_POINT),
+                GlueOrder::Normal,
+            )),
+            "hss" | "vss" => Some(OrderedGlue::with_orders(
+                Scaled::ZERO,
+                Scaled::from_sp(SP_PER_POINT),
+                GlueOrder::Fil,
+                Scaled::from_sp(SP_PER_POINT),
+                GlueOrder::Fil,
+            )),
+            _ => None,
+        };
+        if let Some(glue) = glue {
+            input.pop_front();
+            return Ok(glue);
+        }
+    }
+    scan_glue(input, state, expansions, "leaders", position)
+}
+
 fn infinite_glue(
     stretch_order: GlueOrder,
     stretch: Scaled,
@@ -3320,6 +4154,21 @@ fn infinite_glue(
 
 fn current_space_factor(state: &ExpansionState) -> i32 {
     state.extra_integers[state.space_factor_slot].clamp(1, 32_767)
+}
+
+fn note_event_node(state: &mut ExpansionState, event: &Event) {
+    match event {
+        Event::Character(_) | Event::Hyphenation => state.push_node(LastNode::Glyph),
+        Event::Space | Event::SpaceFactor(_) => {
+            state.push_node(LastNode::Glue(OrderedGlue::fixed(Scaled::ZERO)));
+        }
+        Event::Rule(_) | Event::VerticalRule(_) => state.push_node(LastNode::Rule),
+        Event::Kern { value, .. } => state.push_node(LastNode::Kern(*value)),
+        Event::Glue(glue) => state.push_node(LastNode::Glue(glue.glue)),
+        Event::Penalty { value, .. } => state.push_node(LastNode::Penalty(*value)),
+        Event::MaterializedBox(node) => state.push_node(LastNode::Box((**node).clone())),
+        _ => {}
+    }
 }
 
 fn reset_space_factor(state: &mut ExpansionState) {
@@ -3845,6 +4694,7 @@ fn emit_extra_dimen_event(
         "topskip" => Event::SetTopSkip(value),
         "lineskiplimit" => Event::SetLineSkipLimit(value),
         "scriptspace" => Event::SetScriptSpace(value),
+        "boxmaxdepth" => Event::SetBoxMaxDepth(value),
         "nulldelimiterspace" => Event::SetNullDelimiterSpace(value),
         "delimitershortfall" => Event::SetDelimiterShortfall(value),
         _ => return Ok(()),
@@ -4493,6 +5343,7 @@ fn is_builtin_name(name: &str) -> bool {
             | "hbox"
             | "vbox"
             | "vtop"
+            | "vcenter"
             | "vrule"
             | "hrule"
             | "hskip"
@@ -4506,6 +5357,24 @@ fn is_builtin_name(name: &str) -> bool {
             | "vfilneg"
             | "vss"
             | "penalty"
+            | "kern"
+            | "vadjust"
+            | "raise"
+            | "lower"
+            | "moveleft"
+            | "moveright"
+            | "leaders"
+            | "cleaders"
+            | "xleaders"
+            | "unskip"
+            | "unkern"
+            | "unpenalty"
+            | "lastbox"
+            | "lastskip"
+            | "lastkern"
+            | "lastpenalty"
+            | "lastnodetype"
+            | "vsplit"
             | "showlists"
             | "showbox"
             | "wd"
@@ -5587,6 +6456,19 @@ fn scan_internal_integer(
             Ok(Some(i64::from(input.catcode(index))))
         }
         Binding::Builtin(target) => {
+            if target == "lastpenalty" {
+                input.pop_front();
+                return Ok(Some(match state.last_node() {
+                    Some(LastNode::Penalty(value)) => i64::from(*value),
+                    _ => 0,
+                }));
+            }
+            if target == "lastnodetype" {
+                input.pop_front();
+                return Ok(Some(
+                    state.last_node().map_or(-1, LastNode::node_type) as i64
+                ));
+            }
             if target == "inputlineno" {
                 input.pop_front();
                 return Ok(Some(input.current_line() as i64));
@@ -6310,20 +7192,20 @@ fn write_box_register(
     state.boxes[index as usize] = value;
 }
 
-fn read_box_dimension(state: &ExpansionState, index: u8, field: BoxDimension) -> Scaled {
+fn read_box_dimension(state: &ExpansionState, index: u8, field: BoxDimensionField) -> Scaled {
     state.boxes[usize::from(index)]
         .as_ref()
         .map_or(Scaled::ZERO, |boxed| match field {
-            BoxDimension::Width => boxed.width,
-            BoxDimension::Height => boxed.height,
-            BoxDimension::Depth => boxed.depth,
+            BoxDimensionField::Width => boxed.width,
+            BoxDimensionField::Height => boxed.height,
+            BoxDimensionField::Depth => boxed.depth,
         })
 }
 
 fn write_box_dimension(
     state: &mut ExpansionState,
     index: u8,
-    field: BoxDimension,
+    field: BoxDimensionField,
     value: Scaled,
     global: bool,
 ) {
@@ -6336,9 +7218,9 @@ fn write_box_dimension(
         nodes: NodeList::new(),
     });
     match field {
-        BoxDimension::Width => boxed.width = value,
-        BoxDimension::Height => boxed.height = value,
-        BoxDimension::Depth => boxed.depth = value,
+        BoxDimensionField::Width => boxed.width = value,
+        BoxDimensionField::Height => boxed.height = value,
+        BoxDimensionField::Depth => boxed.depth = value,
     }
 }
 
@@ -6462,6 +7344,13 @@ fn scan_internal_glue(
             input.pop_front();
             let index = scan_register_index(input, state, expansions, "skip", position)?;
             Ok(Some(state.skips[index as usize]))
+        }
+        Binding::Builtin(target) if target == "lastskip" => {
+            input.pop_front();
+            Ok(Some(match state.last_node() {
+                Some(LastNode::Glue(glue)) => *glue,
+                _ => OrderedGlue::fixed(Scaled::ZERO),
+            }))
         }
         Binding::Builtin(target) => {
             let Some(index) = extra_glue_index(&target) else {
@@ -6904,9 +7793,9 @@ fn parse_assignment_target(
         )),
         Binding::Builtin(target) if matches!(target.as_str(), "wd" | "ht" | "dp") => {
             let field = match target.as_str() {
-                "wd" => BoxDimension::Width,
-                "ht" => BoxDimension::Height,
-                "dp" => BoxDimension::Depth,
+                "wd" => BoxDimensionField::Width,
+                "ht" => BoxDimensionField::Height,
+                "dp" => BoxDimensionField::Depth,
                 _ => unreachable!(),
             };
             let index = scan_register_index(input, state, expansions, &target, position)?;
@@ -7355,6 +8244,43 @@ fn expand_the(
             }
         }
         Binding::Builtin(target) => {
+            if target == "lastskip" {
+                return Ok(Expansion::unprotected(literal_tokens(
+                    &format_glue(match state.last_node() {
+                        Some(LastNode::Glue(glue)) => *glue,
+                        _ => OrderedGlue::fixed(Scaled::ZERO),
+                    }),
+                    position,
+                )));
+            }
+            if target == "lastkern" {
+                return Ok(Expansion::unprotected(literal_tokens(
+                    &format_scaled(match state.last_node() {
+                        Some(LastNode::Kern(value)) => *value,
+                        _ => Scaled::ZERO,
+                    }),
+                    position,
+                )));
+            }
+            if target == "lastpenalty" {
+                return Ok(Expansion::unprotected(literal_tokens(
+                    &match state.last_node() {
+                        Some(LastNode::Penalty(value)) => *value,
+                        _ => 0,
+                    }
+                    .to_string(),
+                    position,
+                )));
+            }
+            if target == "lastnodetype" {
+                return Ok(Expansion::unprotected(literal_tokens(
+                    &state
+                        .last_node()
+                        .map_or(-1, LastNode::node_type)
+                        .to_string(),
+                    position,
+                )));
+            }
             if matches!(
                 target.as_str(),
                 "catcode" | "mathcode" | "sfcode" | "delcode" | "uccode" | "lccode"
@@ -8323,6 +9249,20 @@ fn scan_internal_dimension(
             Ok(Some(state.dimens[index as usize]))
         }
         Binding::Builtin(target) => {
+            if target == "lastkern" {
+                input.pop_front();
+                return Ok(Some(match state.last_node() {
+                    Some(LastNode::Kern(value)) => *value,
+                    _ => Scaled::ZERO,
+                }));
+            }
+            if target == "lastskip" {
+                input.pop_front();
+                return Ok(Some(match state.last_node() {
+                    Some(LastNode::Glue(glue)) => glue.width,
+                    _ => Scaled::ZERO,
+                }));
+            }
             if matches!(target.as_str(), "wd" | "ht" | "dp") {
                 input.pop_front();
                 let index = scan_register_index(input, state, expansions, &target, position)?;
@@ -8401,7 +9341,7 @@ fn scan_dimension(
     }
 
     let (whole, fraction, unit) = scan_decimal_unit(input, state, expansions, command, position)?;
-    match unit {
+    let result = match unit {
         ScannedUnit::Named(unit) => {
             build_scaled(&whole, &fraction, &unit, negative, command, position)
         }
@@ -8414,7 +9354,8 @@ fn scan_dimension(
             command,
             position,
         )?)),
-    }
+    }?;
+    Ok(result)
 }
 
 fn scan_mu_dimension(
@@ -8444,13 +9385,14 @@ fn scan_mu_dimension(
         }
     }
     let (whole, fraction, unit) = scan_decimal_unit(input, state, expansions, command, position)?;
-    match unit {
+    let result = match unit {
         ScannedUnit::Named(unit) => build_mu(&whole, &fraction, &unit, negative, command, position),
         ScannedUnit::Internal(_) => Err(Error::at(
             format!("expected 'mu' after \\{command}"),
             position,
         )),
-    }
+    }?;
+    Ok(result)
 }
 
 enum ScannedUnit {
@@ -8518,7 +9460,9 @@ fn scan_decimal_unit(
     skip_scanned_spaces(input, state, expansions, position)?;
     let mut unit = String::new();
     while unit.len() < 5 {
-        expand_front(input, state, expansions, position)?;
+        if unit.is_empty() {
+            expand_front(input, state, expansions, position)?;
+        }
         let Some(Token {
             kind: TokenKind::Character(character),
             ..
@@ -9402,10 +10346,24 @@ mod tests {
                 | Event::Math(_)
                 | Event::BeginBox(_)
                 | Event::EndBox
+                | Event::CaptureCurrentBox { .. }
                 | Event::Rule(_)
+                | Event::VerticalRule(_)
+                | Event::Kern { .. }
                 | Event::Glue(_)
                 | Event::Penalty { .. }
                 | Event::MaterializedBox(_)
+                | Event::UseBoxRegister { .. }
+                | Event::CopyBoxRegister { .. }
+                | Event::SplitBoxRegister { .. }
+                | Event::TakeLastBox(_)
+                | Event::AssignCapturedBox { .. }
+                | Event::RemoveLastNode(_)
+                | Event::SetBoxDimension { .. }
+                | Event::SetNextBoxMotion { .. }
+                | Event::BeginLeader(_)
+                | Event::EndLeader(_)
+                | Event::Adjustment(_)
                 | Event::MaterializedNodes { .. }
                 | Event::BeginShipout
                 | Event::EndShipout
@@ -9423,6 +10381,7 @@ mod tests {
                 | Event::SetLineSkip(_)
                 | Event::SetLineSkipLimit(_)
                 | Event::SetScriptSpace(_)
+                | Event::SetBoxMaxDepth(_)
                 | Event::SetNullDelimiterSpace(_)
                 | Event::SetDelimiterShortfall(_)
                 | Event::SetDelimiterFactor(_)
@@ -11703,6 +12662,83 @@ mod tests {
     }
 
     #[test]
+    fn last_node_queries_and_removals_track_kerns_glue_and_penalties() {
+        let queried = expand_source(
+            "\\kern 2pt\\relax\\the\\lastkern/\\penalty 7\\relax\\the\\lastpenalty/\\hskip 3pt\\relax\\the\\lastskip",
+        )
+        .unwrap();
+        assert_eq!(text(&queried).trim(), "2.0pt/7/3.0pt");
+
+        let removed =
+            expand_source("A\\kern 2pt\\unkern B\\hskip 3pt\\unskip C\\penalty 4\\unpenalty D")
+                .unwrap();
+        assert_eq!(text(&removed).trim(), "ABCD");
+        for kind in [
+            RemovedNodeKind::Kern,
+            RemovedNodeKind::Glue,
+            RemovedNodeKind::Penalty,
+        ] {
+            assert!(removed.contains(&Event::RemoveLastNode(kind)));
+        }
+    }
+
+    #[test]
+    fn motion_leaders_adjustment_and_vsplit_emit_structural_events() {
+        let events = expand_source(
+            "\\setbox0=\\vsplit1 to 20pt\\raise 3pt\\hbox{A}\\leaders\\hbox{+}\\hfil A\\vadjust{\\kern 2pt\\hbox{Adj}}B",
+        )
+        .unwrap();
+        assert!(events.contains(&Event::SetNextBoxMotion {
+            x_offset: Scaled::ZERO,
+            shift: Scaled::whole_points(3),
+        }));
+        assert!(events.contains(&Event::BeginLeader(LeaderKind::Leaders)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::EndLeader(glue) if glue.stretch_order == GlueOrder::Fil
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Adjustment(_)))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::SplitBoxRegister { source: 1, target: 0, height, .. }
+                if *height == Scaled::whole_points(20)
+        )));
+    }
+
+    #[test]
+    fn hbox_and_vcenter_materialize_as_math_box_nodes() {
+        let events =
+            expand_source("$a+\\hbox{text}+b$ $$\\vcenter{\\vbox{\\hbox{Top}\\hbox{Bottom}}}+x$$")
+                .unwrap();
+        let math_lists: Vec<&rutex_math::MathList> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Math(event) => Some(&event.list),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(math_lists.len(), 2);
+        assert!(math_lists[0].nodes.iter().any(|node| matches!(
+            node,
+            rutex_math::MathNode::Box {
+                vertical_center: false,
+                ..
+            }
+        )));
+        assert!(math_lists[1].nodes.iter().any(|node| matches!(
+            node,
+            rutex_math::MathNode::Box {
+                vertical_center: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn vertical_fill_glue_is_rejected_inside_a_horizontal_box() {
         let error = expand_source("\\hbox{A\\vfill B}").unwrap_err();
         assert!(
@@ -11848,7 +12884,7 @@ mod tests {
             "\\setbox0=\\hbox{\\vrule width2pt height3pt depth1pt}\\setbox1=\\vbox{Z}\\setbox2=\\vtop{Y}\\ifhbox0 H\\else F\\fi\\ifvbox1 V\\else F\\fi\\ifvbox2 T\\else F\\fi\\ifvoid3 O\\else F\\fi\\ifvoid0 N\\else V\\fi\\the\\wd0/\\the\\ht0/\\the\\dp0",
         )
         .unwrap();
-        assert_eq!(text(&events).trim(), "H V T OV2.0pt/3.0pt/1.0pt");
+        assert_eq!(text(&events).trim(), "Z\nY\nH V T OV2.0pt/3.0pt/1.0pt");
 
         for (source, expected) in [
             ("\\ifeof0 T\\else F\\fi", "T"),
@@ -12086,6 +13122,7 @@ mod tests {
         assert!(matches!(events.as_slice(), [
             Event::BeginGroup,
             Event::BeginBox(first),
+            Event::CaptureCurrentBox { .. },
             Event::Rule(rule),
             ..
         ] if first.kind == BoxKind::Horizontal

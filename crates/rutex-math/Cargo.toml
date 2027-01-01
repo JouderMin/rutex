@@ -5,3 +5,4 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+rutex-core.workspace = true
