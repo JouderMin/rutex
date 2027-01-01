@@ -1,0 +1,20 @@
+% rutex starts in TeX82 INITEX state; this document supplies its own format setup.
+\catcode`\{=1 \catcode`\}=2 \catcode`\$=3 \catcode`\&=4 \catcode`\#=6 \catcode`\^=7 \catcode`\_=8 \catcode`\~=13
+\hsize=6.5in \vsize=8.9in \baselineskip=12pt \parskip=0pt plus 1pt
+\tolerance=200 \pretolerance=100 \lefthyphenmin=2 \righthyphenmin=3
+\font\tenrm=cmr10 \font\tenbf=cmbx10 \font\tenit=cmti10
+\def\rm{\tenrm}\def\bf{\tenbf}\def\it{\tenit}
+\tenrm
+{\bf Repository Guidelines\par}
+\hsize=420pt
+\parindent=16pt
+\hyphenpenalty=75
+\font\body=cmr10 at 11pt
+\def\name{rutex}
+\body Hello from \name! This paragraph is long enough to wrap across several lines. The engine embeds Computer Modern Type 1 fonts and uses scaled points, TFM glue, and dynamic programming to justify each line while leaving the final line ragged.
+
+A second paragraph shows grouping in action. A {\bf bold phrase} and an {\it italic phrase} return to roman after their groups, and local definitions stay local: {\def\name{local}\name} inside the group, then \name\ outside. The words office, flow, first, and WA exercise ligatures and kerning.
+
+Manual hyphenation can be selected by narrowing a group:\par
+{\hsize=60pt An extra\-ordinary\par}
+\bye

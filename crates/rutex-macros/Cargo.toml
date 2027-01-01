@@ -1,0 +1,10 @@
+[package]
+name = "rutex-macros"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+rutex-core.workspace = true
+rutex-math.workspace = true
+thiserror.workspace = true

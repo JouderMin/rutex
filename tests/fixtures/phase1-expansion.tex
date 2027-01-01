@@ -1,0 +1,15 @@
+\catcode`\{=1 \catcode`\}=2 \catcode`\$=3 \catcode`\&=4 \catcode`\#=6 \catcode`\^=7 \catcode`\_=8 \catcode`\~=13
+\hsize=6.5in \vsize=8.9in \parindent=0pt \baselineskip=12pt \parskip=0pt plus 1pt \topskip=10pt \lineskip=1pt \lineskiplimit=0pt \tolerance=200 \pretolerance=100 \lefthyphenmin=2 \righthyphenmin=3
+\font\tenrm=cmr10 \tenrm
+\parindent=0pt
+\def\office{office}
+\global\def\persisted{flow}
+{\globaldefs=1 \def\forced{first}}
+\let\alias=b
+\ifx\alias b Yes\else No\fi
+\ifdefined\forced Forced\else Missing\fi
+\ifdefined\persisted Global\else Local\fi
+\office\ \persisted\ \forced
+\skip0=0pt plus 1fil \advance\skip0 by 0pt plus 1fill
+\edef\glue{\the\skip0}\glue
+\bye

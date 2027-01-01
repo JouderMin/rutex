@@ -1,0 +1,254 @@
+% Test-only Plain TeX definitions. This file is never part of the engine core.
+\catcode`\{=1 \catcode`\}=2 \catcode`\$=3 \catcode`\&=4
+\catcode`\#=6 \catcode`\^=7 \catcode`\_=8
+\chardef\active=13 \catcode`\~=13
+\catcode`\@=11
+
+% Plain defaults that are not TeX82 INITEX state.
+\newlinechar=-1 \defaultskewchar=-1
+\delimiterfactor=901 \showboxbreadth=5 \showboxdepth=3 \errorcontextlines=5
+\defaulthyphenchar=`\-
+\lefthyphenmin=2 \righthyphenmin=3
+\thinmuskip=3mu \medmuskip=4mu plus 2mu minus 4mu \thickmuskip=5mu plus 5mu
+\tolerance=200 \pretolerance=100 \hbadness=1000 \vbadness=1000
+\linepenalty=10 \hyphenpenalty=50 \exhyphenpenalty=50
+\binoppenalty=700 \relpenalty=500 \clubpenalty=150 \widowpenalty=150
+\displaywidowpenalty=50 \brokenpenalty=100 \predisplaypenalty=10000
+\doublehyphendemerits=10000 \finalhyphendemerits=5000 \adjdemerits=10000
+\tracinglostchars=1 \uchyph=1
+\hfuzz=0.1pt \vfuzz=0.1pt \overfullrule=5pt
+\hsize=6.5in \vsize=8.9in \parindent=20pt
+\maxdepth=4pt \splitmaxdepth=16383.99998pt \boxmaxdepth=16383.99998pt
+\delimitershortfall=5pt \nulldelimiterspace=1.2pt \scriptspace=0.5pt
+\parskip=0pt plus 1pt
+\abovedisplayskip=12pt plus 3pt minus 9pt
+\abovedisplayshortskip=0pt plus 3pt
+\belowdisplayskip=12pt plus 3pt minus 9pt
+\belowdisplayshortskip=7pt plus 3pt minus 4pt
+\topskip=10pt \splittopskip=10pt \parfillskip=0pt plus 1fil
+\baselineskip=12pt \lineskip=1pt \lineskiplimit=0pt
+
+% Plain font selection.
+\font\tenrm=cmr10 \font\tenbf=cmbx10 \font\tenit=cmti10
+\font\teni=cmmi10 \font\tensy=cmsy10 \font\tenex=cmex10
+\font\sevenrm=cmr10 at 7pt \font\fiverm=cmr10 at 5pt
+\font\seveni=cmmi10 at 7pt \font\fivei=cmmi10 at 5pt
+\font\sevensy=cmsy10 at 7pt \font\fivesy=cmsy10 at 5pt
+\font\sevenex=cmex10 at 7pt \font\fiveex=cmex10 at 5pt
+\def\rm{\tenrm} \def\bf{\tenbf} \def\it{\tenit}
+\textfont0=\tenrm \scriptfont0=\sevenrm \scriptscriptfont0=\fiverm
+\textfont1=\teni \scriptfont1=\seveni \scriptscriptfont1=\fivei
+\textfont2=\tensy \scriptfont2=\sevensy \scriptscriptfont2=\fivesy
+\textfont3=\tenex \scriptfont3=\sevenex \scriptscriptfont3=\fiveex
+
+% Plain character code overrides (letters and digits stay at INITEX mathcodes).
+\mathcode`\!="5021 \mathcode`\(="4028 \mathcode`\)="5029
+\mathcode`\*="2203 \mathcode`\+="202B \mathcode`\,="613B
+\mathcode`\-="2200 \mathcode`\.="013A \mathcode`\/="013D
+\mathcode`\:="303A \mathcode`\;="603B \mathcode`\<="313C
+\mathcode`\=="303D \mathcode`\>="313E \mathcode`\?="503F
+\mathcode`\[="405B \mathcode`\\="026E \mathcode`\]="505D
+\mathcode`\{="4266 \mathcode`\|="026A \mathcode`\}="5267
+\delcode`\(="028300 \delcode`\)="029301 \delcode`\[="05B302
+\delcode`\]="05D303 \delcode`\<="26830A \delcode`\>="26930B
+\delcode`\/="02F30E \delcode`\|="26A30C \delcode`\\="26E30F
+\sfcode`\)=0 \sfcode`\'=0 \sfcode`\]=0
+\sfcode`\.=3000 \sfcode`\?=3000 \sfcode`\!=3000
+\sfcode`\:=2000 \sfcode`\;=1500 \sfcode`\,=1250
+
+% Plain math symbol and accent macros.
+\mathchardef\alpha="010B
+\mathchardef\beta="010C
+\mathchardef\gamma="010D
+\mathchardef\delta="010E
+\mathchardef\epsilon="010F
+\mathchardef\zeta="0110
+\mathchardef\eta="0111
+\mathchardef\theta="0112
+\mathchardef\iota="0113
+\mathchardef\kappa="0114
+\mathchardef\lambda="0115
+\mathchardef\mu="0116
+\mathchardef\nu="0117
+\mathchardef\xi="0118
+\mathchardef\pi="0119
+\mathchardef\rho="011A
+\mathchardef\sigma="011B
+\mathchardef\tau="011C
+\mathchardef\upsilon="011D
+\mathchardef\phi="011E
+\mathchardef\chi="011F
+\mathchardef\psi="0120
+\mathchardef\omega="0121
+\mathchardef\varepsilon="0122
+\mathchardef\vartheta="0123
+\mathchardef\varpi="0124
+\mathchardef\varrho="0125
+\mathchardef\varsigma="0126
+\mathchardef\varphi="0127
+\mathchardef\Gamma="7000
+\mathchardef\Delta="7001
+\mathchardef\Theta="7002
+\mathchardef\Lambda="7003
+\mathchardef\Xi="7004
+\mathchardef\Pi="7005
+\mathchardef\Sigma="7006
+\mathchardef\Upsilon="7007
+\mathchardef\Phi="7008
+\mathchardef\Psi="7009
+\mathchardef\Omega="700A
+\mathchardef\aleph="0240
+\mathchardef\imath="017B
+\mathchardef\jmath="017C
+\mathchardef\ell="0160
+\mathchardef\wp="017D
+\mathchardef\Re="023C
+\mathchardef\Im="023D
+\mathchardef\partial="0140
+\mathchardef\infty="0231
+\mathchardef\prime="0230
+\mathchardef\emptyset="023B
+\mathchardef\nabla="0272
+\mathchardef\top="023E
+\mathchardef\bot="023F
+\mathchardef\triangle="0234
+\mathchardef\forall="0238
+\mathchardef\exists="0239
+\mathchardef\neg="023A
+\mathchardef\lnot="023A
+\mathchardef\flat="015B
+\mathchardef\natural="015C
+\mathchardef\sharp="015D
+\mathchardef\clubsuit="027C
+\mathchardef\diamondsuit="027D
+\mathchardef\heartsuit="027E
+\mathchardef\spadesuit="027F
+\mathchardef\coprod="1360
+\mathchardef\bigvee="1357
+\mathchardef\bigwedge="1356
+\mathchardef\biguplus="1355
+\mathchardef\bigcap="1354
+\mathchardef\bigcup="1353
+\mathchardef\intop="1352
+\def\int{\mathop{\mathchar"1352}\nolimits}
+\mathchardef\prod="1351
+\mathchardef\sum="1350
+\mathchardef\bigotimes="134E
+\mathchardef\bigoplus="134C
+\mathchardef\bigodot="134A
+\mathchardef\ointop="1348
+\def\oint{\mathop{\mathchar"1348}\nolimits}
+\mathchardef\bigsqcup="1346
+\mathchardef\smallint="1273
+\mathchardef\triangleleft="212F
+\mathchardef\triangleright="212E
+\mathchardef\bigtriangleup="2234
+\mathchardef\bigtriangledown="2235
+\mathchardef\wedge="225E
+\mathchardef\land="225E
+\mathchardef\vee="225F
+\mathchardef\lor="225F
+\mathchardef\cap="225C
+\mathchardef\cup="225B
+\mathchardef\ddagger="227A
+\mathchardef\dagger="2279
+\mathchardef\sqcap="2275
+\mathchardef\sqcup="2274
+\mathchardef\uplus="225D
+\mathchardef\amalg="2271
+\mathchardef\diamond="2205
+\mathchardef\bullet="220F
+\mathchardef\wr="226F
+\mathchardef\div="2204
+\mathchardef\odot="220C
+\mathchardef\oslash="220B
+\mathchardef\otimes="220A
+\mathchardef\ominus="2209
+\mathchardef\oplus="2208
+\mathchardef\mp="2207
+\mathchardef\pm="2206
+\mathchardef\circ="220E
+\mathchardef\bigcirc="220D
+\mathchardef\setminus="226E
+\mathchardef\cdot="2201
+\mathchardef\ast="2203
+\mathchardef\times="2202
+\mathchardef\star="213F
+\mathchardef\propto="322F
+\mathchardef\sqsubseteq="3276
+\mathchardef\sqsupseteq="3277
+\mathchardef\parallel="326B
+\mathchardef\mid="326A
+\mathchardef\dashv="3261
+\mathchardef\vdash="3260
+\mathchardef\nearrow="3225
+\mathchardef\searrow="3226
+\mathchardef\nwarrow="322D
+\mathchardef\swarrow="322E
+\mathchardef\Leftrightarrow="322C
+\mathchardef\Leftarrow="3228
+\mathchardef\Rightarrow="3229
+\mathchardef\leq="3214
+\mathchardef\le="3214
+\mathchardef\geq="3215
+\mathchardef\ge="3215
+\mathchardef\succ="321F
+\mathchardef\prec="321E
+\mathchardef\approx="3219
+\mathchardef\succeq="3217
+\mathchardef\preceq="3216
+\mathchardef\supset="321B
+\mathchardef\subset="321A
+\mathchardef\supseteq="3213
+\mathchardef\subseteq="3212
+\mathchardef\in="3232
+\mathchardef\ni="3233
+\mathchardef\owns="3233
+\mathchardef\gg="321D
+\mathchardef\ll="321C
+\mathchardef\not="3236
+\mathchardef\leftrightarrow="3224
+\mathchardef\leftarrow="3220
+\mathchardef\gets="3220
+\mathchardef\rightarrow="3221
+\mathchardef\to="3221
+\mathchardef\mapstochar="3237
+\mathchardef\sim="3218
+\mathchardef\simeq="3227
+\mathchardef\perp="323F
+\mathchardef\equiv="3211
+\mathchardef\asymp="3210
+\mathchardef\smile="315E
+\mathchardef\frown="315F
+\mathchardef\leftharpoonup="3128
+\mathchardef\leftharpoondown="3129
+\mathchardef\rightharpoonup="312A
+\mathchardef\rightharpoondown="312B
+\mathchardef\lhook="312C
+\mathchardef\rhook="312D
+\mathchardef\ldotp="613A
+\mathchardef\cdotp="6201
+\mathchardef\colon="603A
+\def\acute{\mathaccent"7013}
+\def\grave{\mathaccent"7012}
+\def\ddot{\mathaccent"707F}
+\def\tilde{\mathaccent"707E}
+\def\bar{\mathaccent"7016}
+\def\breve{\mathaccent"7015}
+\def\check{\mathaccent"7014}
+\def\hat{\mathaccent"705E}
+\def\vec{\mathaccent"017E}
+\def\dot{\mathaccent"705F}
+\def\widetilde{\mathaccent"0365}
+\def\widehat{\mathaccent"0362}
+\def\vert{\delimiter"26A30C}
+\def\Vert{\delimiter"26B30D}
+\def\backslash{\delimiter"26E30F}
+\def\lfloor{\delimiter"262304}
+\def\rfloor{\delimiter"263305}
+\def\lceil{\delimiter"264306}
+\def\rceil{\delimiter"265307}
+\def\langle{\delimiter"26830A}
+\def\rangle{\delimiter"26930B}
+\def\sqrt{\radical"270370 }
+

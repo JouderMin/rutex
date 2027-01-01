@@ -1,0 +1,48 @@
+[workspace]
+members = [
+    "crates/rutex-core",
+    "crates/rutex-fontdb",
+    "crates/rutex-macros",
+    "crates/rutex-math",
+    "crates/rutex-primitives",
+    "crates/rutex-xdv",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+mimalloc = "0.1.52"
+rayon = "1.12.0"
+rutex-core = { path = "crates/rutex-core" }
+rutex-fontdb = { path = "crates/rutex-fontdb" }
+rutex-macros = { path = "crates/rutex-macros" }
+rutex-math = { path = "crates/rutex-math" }
+rutex-primitives = { path = "crates/rutex-primitives" }
+rutex-xdv = { path = "crates/rutex-xdv" }
+rustc-hash = "2.1.5"
+thiserror = "2.0.21"
+
+[package]
+name = "rutex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+rayon.workspace = true
+rutex-core.workspace = true
+rutex-fontdb.workspace = true
+rutex-macros.workspace = true
+rutex-math.workspace = true
+rutex-primitives.workspace = true
+rutex-xdv.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

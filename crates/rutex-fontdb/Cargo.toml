@@ -1,0 +1,6 @@
+[package]
+name = "rutex-fontdb"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

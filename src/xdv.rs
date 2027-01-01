@@ -1,0 +1,410 @@
+//! Adapter from laid-out boxes to the independent `rutex-xdv` writer.
+
+use std::mem;
+
+use rustc_hash::FxHashMap;
+
+use crate::boxes::{HBox, HItem, Scaled, VItem};
+use crate::fonts::{FontCatalog, FontId};
+use crate::layout::{Document, MARGIN, Page};
+use rutex_xdv::{Item, Rule, TextRun};
+
+pub use rutex_xdv::Error;
+
+/// Serializes a typeset document as XDV bytes.
+pub fn write_xdv(document: &Document) -> Result<Vec<u8>, Error> {
+    let mut fonts = FontTable::new(&document.fonts);
+    let mut pages = Vec::with_capacity(document.pages.len());
+    for page in &document.pages {
+        pages.push(xdv_page(page, &mut fonts)?);
+    }
+    rutex_xdv::write_xdv_with_magnification(
+        &rutex_xdv::Document {
+            pages,
+            fonts: fonts.fonts,
+        },
+        document.mag,
+    )
+}
+
+struct FontTable<'a> {
+    catalog: &'a FontCatalog,
+    ids: FxHashMap<(FontId, i64), usize>,
+    fonts: Vec<rutex_xdv::Font>,
+}
+
+impl<'a> FontTable<'a> {
+    fn new(catalog: &'a FontCatalog) -> Self {
+        Self {
+            catalog,
+            ids: FxHashMap::default(),
+            fonts: Vec::new(),
+        }
+    }
+
+    fn index(&mut self, font: FontId, size: Scaled) -> Result<usize, Error> {
+        let key = (font, size.raw());
+        if let Some(index) = self.ids.get(&key) {
+            return Ok(*index);
+        }
+        let face = self
+            .catalog
+            .face(font)
+            .expect("laid-out glyphs reference a loaded font face");
+        let index = self.fonts.len();
+        self.fonts.push(rutex_xdv::Font {
+            name: face.logical_name().to_owned(),
+            checksum: face.checksum(),
+            design_size: dimension(face.design_size())?,
+            scaled_size: dimension(size)?,
+        });
+        self.ids.insert(key, index);
+        Ok(index)
+    }
+}
+
+fn xdv_page(page: &Page, fonts: &mut FontTable<'_>) -> Result<rutex_xdv::Page, Error> {
+    let mut items = Vec::new();
+    let mut cursor_y = page.height - MARGIN;
+    for item in &page.content.items {
+        match item {
+            VItem::Glue(glue) => cursor_y = cursor_y - glue.width,
+            VItem::OrderedGlue(glue) => cursor_y = cursor_y - glue.width,
+            VItem::HBox(boxed) => {
+                let baseline = cursor_y - boxed.height;
+                collect_hbox(&mut items, fonts, boxed, MARGIN, baseline, page.height)?;
+                cursor_y = baseline - boxed.depth;
+            }
+            VItem::VBox(boxed) => {
+                collect_vbox_top(&mut items, fonts, boxed, MARGIN, cursor_y, page.height)?;
+                cursor_y = cursor_y - boxed.height - boxed.depth;
+            }
+            VItem::Penalty(_) => {}
+        }
+    }
+    if let Some(folio) = &page.folio {
+        let centered = MARGIN + Scaled::from_sp((page.content.width - folio.width).raw() / 2);
+        collect_hbox(
+            &mut items,
+            fonts,
+            folio,
+            centered,
+            page.folio_baseline,
+            page.height,
+        )?;
+    }
+    Ok(rutex_xdv::Page {
+        width: dimension(page.width)?,
+        height: dimension(page.height)?,
+        items,
+    })
+}
+
+struct PendingRun {
+    text: Vec<u8>,
+    start_x: Scaled,
+    font: Option<FontId>,
+    size: Scaled,
+    shift: Scaled,
+    advance: Scaled,
+}
+
+impl PendingRun {
+    fn new() -> Self {
+        Self {
+            text: Vec::new(),
+            start_x: Scaled::ZERO,
+            font: None,
+            size: Scaled::ZERO,
+            shift: Scaled::ZERO,
+            advance: Scaled::ZERO,
+        }
+    }
+
+    fn flush(
+        &mut self,
+        items: &mut Vec<Item>,
+        fonts: &mut FontTable<'_>,
+        baseline: Scaled,
+        page_height: Scaled,
+    ) -> Result<(), Error> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        let font = fonts.index(self.font.expect("pending text has a font"), self.size)?;
+        let y = page_height - (baseline + self.shift);
+        items.push(Item::Text(TextRun {
+            x: dimension(self.start_x)?,
+            y: dimension(y)?,
+            font,
+            text: mem::take(&mut self.text),
+            advance: dimension(self.advance)?,
+        }));
+        self.advance = Scaled::ZERO;
+        Ok(())
+    }
+}
+
+fn collect_hbox(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    boxed: &HBox,
+    start_x: Scaled,
+    baseline: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    let mut x = start_x;
+    let mut run = PendingRun::new();
+    for item in &boxed.items {
+        match item {
+            HItem::Glyph(glyph) => {
+                if !run.text.is_empty()
+                    && (run.font != Some(glyph.font)
+                        || run.size != glyph.size
+                        || run.shift != glyph.shift)
+                {
+                    run.flush(items, fonts, baseline, page_height)?;
+                }
+                if run.text.is_empty() {
+                    run.start_x = x;
+                    run.font = Some(glyph.font);
+                    run.size = glyph.size;
+                    run.shift = glyph.shift;
+                    run.advance = Scaled::ZERO;
+                }
+                run.text.push(glyph.code);
+                x += glyph.width;
+                run.advance += glyph.width;
+            }
+            HItem::Glue(glue) => {
+                run.flush(items, fonts, baseline, page_height)?;
+                x += glue.width;
+            }
+            HItem::OrderedGlue(glue) => {
+                run.flush(items, fonts, baseline, page_height)?;
+                x += glue.width;
+            }
+            HItem::Kern(width) => {
+                run.flush(items, fonts, baseline, page_height)?;
+                x += *width;
+            }
+            HItem::Rule {
+                width,
+                height,
+                depth,
+            } => {
+                run.flush(items, fonts, baseline, page_height)?;
+                let total_height = *height + *depth;
+                if width.raw() > 0 && total_height.raw() > 0 {
+                    items.push(Item::Rule(Rule {
+                        x: dimension(x)?,
+                        y: dimension(page_height - (baseline + *height))?,
+                        width: dimension(*width)?,
+                        height: dimension(total_height)?,
+                    }));
+                }
+                x += *width;
+            }
+            HItem::Box {
+                boxed,
+                x_offset,
+                shift,
+                advance,
+            } => {
+                run.flush(items, fonts, baseline, page_height)?;
+                collect_hbox(
+                    items,
+                    fonts,
+                    boxed,
+                    x + *x_offset,
+                    baseline + *shift,
+                    page_height,
+                )?;
+                x += *advance;
+            }
+            HItem::VBox {
+                boxed,
+                x_offset,
+                shift,
+                advance,
+            } => {
+                run.flush(items, fonts, baseline, page_height)?;
+                collect_vbox_top(
+                    items,
+                    fonts,
+                    boxed,
+                    x + *x_offset,
+                    baseline + *shift + boxed.height,
+                    page_height,
+                )?;
+                x += *advance;
+            }
+            HItem::Penalty(_) => {}
+            HItem::Discretionary(_) => {
+                debug_assert!(false, "line breaking must materialize discretionary nodes");
+            }
+        }
+    }
+    run.flush(items, fonts, baseline, page_height)
+}
+
+fn collect_vbox_top(
+    items: &mut Vec<Item>,
+    fonts: &mut FontTable<'_>,
+    boxed: &crate::boxes::VBox,
+    x: Scaled,
+    mut top: Scaled,
+    page_height: Scaled,
+) -> Result<(), Error> {
+    for item in &boxed.items {
+        match item {
+            VItem::Glue(glue) => top = top - glue.width,
+            VItem::OrderedGlue(glue) => top = top - glue.width,
+            VItem::HBox(line) => {
+                let baseline = top - line.height;
+                collect_hbox(items, fonts, line, x, baseline, page_height)?;
+                top = baseline - line.depth;
+            }
+            VItem::VBox(inner) => {
+                collect_vbox_top(items, fonts, inner, x, top, page_height)?;
+                top = top - inner.height - inner.depth;
+            }
+            VItem::Penalty(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn dimension(value: Scaled) -> Result<i32, Error> {
+    i32::try_from(value.raw()).map_err(|_| Error::DimensionOutOfRange(value.raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typeset;
+
+    const TEXT_PRELUDE: &str = concat!(
+        include_str!("../tests/fixtures/plain-test-format.tex"),
+        "\\tenrm "
+    );
+    const MATH_PRELUDE: &str = concat!(
+        include_str!("../tests/fixtures/plain-test-format.tex"),
+        "\\tenrm "
+    );
+
+    #[test]
+    fn writes_xdv_with_font_definitions_and_page_sizes() {
+        let document = typeset(
+            &format!("{TEXT_PRELUDE}\\bf Bold\\rm office WA"),
+            &Default::default(),
+        )
+        .unwrap();
+        let xdv = write_xdv(&document).unwrap();
+
+        assert_eq!(&xdv[..2], &[247, 7]);
+        assert!(xdv.windows(5).any(|bytes| bytes == b"cmr10"));
+        assert!(xdv.windows(6).any(|bytes| bytes == b"cmbx10"));
+        assert!(!xdv.windows(9).any(|bytes| bytes == b"Helvetica"));
+        assert!(xdv.windows(8).any(|bytes| bytes == b"39158276"));
+        assert!(xdv.windows(8).any(|bytes| bytes == b"55380990"));
+    }
+
+    #[test]
+    fn writes_magnification_into_the_xdv_preamble_and_postamble() {
+        let document = typeset(
+            &format!("{TEXT_PRELUDE}\\mag=1800 scaled text\\bye"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(document.mag, 1800);
+        let xdv = write_xdv(&document).unwrap();
+        let preamble_mag = u32::from_be_bytes(xdv[10..14].try_into().unwrap());
+        assert_eq!(preamble_mag, 1800);
+    }
+
+    #[test]
+    fn nested_vertical_box_aligns_its_first_line_with_the_box_top() {
+        let document = typeset(
+            &format!("{TEXT_PRELUDE}\\parindent=0pt \\vbox{{\\hbox{{A}}\\hbox{{B}}}}\\bye"),
+            &Default::default(),
+        )
+        .unwrap();
+        let outer = document.pages[0]
+            .content
+            .items
+            .iter()
+            .find_map(|item| match item {
+                VItem::HBox(line) => Some(line),
+                _ => None,
+            })
+            .unwrap();
+        let boxed = outer
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HItem::VBox { boxed, .. } => Some(boxed.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        let VItem::HBox(first) = &boxed.items[0] else {
+            panic!("first child is a horizontal line");
+        };
+        let mut fonts = FontTable::new(&document.fonts);
+        let page = xdv_page(&document.pages[0], &mut fonts).unwrap();
+        let y = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Text(run) if run.text.first() == Some(&b'A') => Some(run.y),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(y, (MARGIN + first.height).raw() as i32);
+    }
+
+    #[test]
+    fn keeps_font_instances_distinct_by_scaled_size() {
+        let source =
+            format!("{TEXT_PRELUDE}\\font\\eleven=cmr10 at 11pt \\tenrm ten \\eleven eleven");
+        let document = typeset(&source, &Default::default()).unwrap();
+        let xdv = write_xdv(&document).unwrap();
+        let cmr10_defs = xdv.windows(5).filter(|bytes| *bytes == b"cmr10").count();
+        assert!(
+            cmr10_defs >= 4,
+            "two page/postamble definitions per instance"
+        );
+    }
+
+    #[test]
+    fn serializes_math_glyphs_and_rules() {
+        let document = typeset(
+            &format!("{MATH_PRELUDE}$x^{{y^2}}+{{a\\over b}}+\\sqrt{{z}}+\\sum_{{i=1}}^n i$"),
+            &Default::default(),
+        )
+        .unwrap();
+        let xdv = write_xdv(&document).unwrap();
+
+        assert!(xdv.windows(6).any(|bytes| bytes == b"cmmi10"));
+        assert!(xdv.windows(6).any(|bytes| bytes == b"cmex10"));
+        assert!(
+            xdv.contains(&132),
+            "fraction bars and radical rules use set_rule"
+        );
+    }
+
+    #[test]
+    fn is_deterministic_across_pages() {
+        let mut source = format!("{TEXT_PRELUDE}\\hsize=120pt\\vsize=144pt\\parindent=0pt ");
+        for index in 1..=64 {
+            source.push_str(&format!(
+                "Paragraph {index} exercises office ligatures, flow, first, and kerning.\n\n"
+            ));
+        }
+        source.push_str("\\bye");
+        let document = typeset(&source, &Default::default()).unwrap();
+        assert!(document.pages.len() >= 8);
+        assert_eq!(write_xdv(&document), write_xdv(&document));
+    }
+}
