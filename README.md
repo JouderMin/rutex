@@ -1,5 +1,7 @@
 # rutex
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 `rutex` is an independent Rust implementation of a TeX-style typesetting engine. It starts from TeX82 INITEX state, expands macros, lays out text and math using TFM metrics and Type 1 fonts, writes deterministic XDV, and can pass the result to `xdvipdfmx` for PDF conversion.
 
 The project is under active development and is not yet a drop-in replacement for TeX or pdfTeX. The macro engine is available as a reusable workspace crate for tools such as a TeX language server.
@@ -179,4 +181,6 @@ Use `cargo test --workspace --offline <name>` for a focused test. For output cha
 
 ## License
 
-This repository is licensed under the **MIT Non-Commercial License (MITNC) Version 1.1**. See [LICENSE](LICENSE). Commercial use requires prior written permission from the copyright holder.
+This repository is licensed under the **MIT + No Capture License (MITNC-1.1)**, maintained by [the-shop/mitnc](https://github.com/the-shop/mitnc). See [LICENSE](LICENSE) for the complete terms and the definition of an Excluded Party.
+
+MITNC-1.1 is a source-available license, not an OSI-approved open-source license. `NC` means **No Capture**, not NonCommercial: commercial use, modification, sublicensing, and resale are permitted for licensees that are not Excluded Parties. The `LICENSE` file preserves the required copyright-management and SPDX notices.
