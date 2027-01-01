@@ -24,10 +24,12 @@ mod values;
 pub use error::{Error, Position, Result};
 pub use expand::{
     BoxCapture, BoxDimensionField, BoxEvent, BoxSize, EquationNumber, EquationSide, Event,
-    ExpansionSession, FontEvent, FontSpec, GlueEvent, HyphenationExceptionEvent,
-    HyphenationPatternsEvent, KernAxis, MathEvent, MathFontStyle, MathFontTable, RemovedNodeKind,
-    RuleEvent, SkewCharEvent, expand_into, expand_source, expand_source_in_dir,
-    expand_source_in_dir_into, expand_source_in_dir_with_session, expand_source_into,
+    ExpansionSession, FontEvent, FontMetricProvider, FontSpec, GlueEvent,
+    HyphenationExceptionEvent, HyphenationPatternsEvent, KernAxis, LayoutQueryProvider, MathEvent,
+    MathFontStyle, MathFontTable, RemovedNodeKind, RuleEvent, SkewCharEvent, expand_into,
+    expand_source, expand_source_in_dir, expand_source_in_dir_into,
+    expand_source_in_dir_with_session, expand_source_in_dir_with_session_and_metrics,
+    expand_source_in_dir_with_session_and_providers, expand_source_into,
 };
 pub use lexer::{Token, TokenKind, tokenize};
 pub use rutex_core::{Diagnostic, DiagnosticLevel, DiagnosticSink, Mode, ModeStack};

@@ -52,7 +52,7 @@ const AFTER_HELP: &str = r#"Supported commands: \def, \gdef, \edef, \xdef, \long
                     \detokenize, \number, \romannumeral, \iftrue, \iffalse,
                     \ifdefined, \ifcsname, \ifx, \if, \ifcat, \ifnum, \ifdim,
                     \ifodd, \ifcase, \ifhmode, \ifvmode, \ifmmode, \ifinner,
-                    \unless, \else, \or, \fi, \font, \par, \newline, \-,
+                    \unless, \else, \or, \fi, \font, \par, \newline, \-, \/,
                     \hyphenation, \relax, \bye, \end
 Register commands: \count, \dimen, \skip, \toks, \countdef, \dimendef,
                    \skipdef, \toksdef, \advance, \multiply, \divide,
@@ -64,7 +64,7 @@ Format loading: \input, \message, \errmessage, \write, \patterns (installs hyphe
                 \hbox, \vbox, \vtop, \vcenter, \vrule, \hrule, \showlists, \showbox,
                 \wd, \ht, \dp
 Output boxes: \shipout, \box, \copy, \unvbox, \unhbox, \unvcopy, \unhcopy,
-              \lastbox, \vsplit, \vadjust
+              \lastbox, \vsplit, \vadjust, \insert
 Spacing/nodes: \hskip, \vskip, \kern, \hfil, \hfill, \hfilneg, \hss,
                \vfil, \vfill, \vfilneg, \vss, \penalty, \raise, \lower,
                \moveleft, \moveright, \leaders, \cleaders, \xleaders,
@@ -72,11 +72,16 @@ Spacing/nodes: \hskip, \vskip, \kern, \hfil, \hfill, \hfilneg, \hss,
                \unskip, \unkern, \unpenalty
 Layout assignments: \hsize, \parindent, \baselineskip, \parskip, \vsize,
                     \topskip, \lineskip, \lineskiplimit,
+                    \leftskip, \rightskip, \parfillskip, \spaceskip, \xspaceskip,
+                    \hangindent, \hangafter, \parshape,
                     \scriptspace, \nulldelimiterspace, \delimitershortfall, \delimiterfactor,
                     \lefthyphenmin, \righthyphenmin, \language, \looseness
 Line breaking: \pretolerance, \tolerance, \emergencystretch,
                \linepenalty, \hyphenpenalty, \exhyphenpenalty,
                \adjdemerits, \doublehyphendemerits, \finalhyphendemerits
+Page state: \prevgraf, \badness, \prevdepth, \pagegoal, \pagetotal, \pagedepth,
+            \pageshrink, \pagestretch, \pagefilstretch, \pagefillstretch, \pagefilllstretch,
+            \mark, \topmark, \firstmark, \botmark
 Fonts: declare and select explicitly with \font\name=family [at size | scaled factor];
        \rm, \bf, and \it are document or format macros, not core built-ins
 The engine starts in TeX82 INITEX state: formats or documents define catcodes, parameters, fonts, math symbols, \sqrt, accents, and \rm/\bf/\it.
@@ -112,6 +117,12 @@ fn run(cli: Cli) -> Result<()> {
     };
     let document = rutex::typeset_in_dir(&source, cli.input.parent(), &options)
         .with_context(|| cli.input.display().to_string())?;
+    if document.pages.is_empty() {
+        if output != Path::new("-") {
+            println!("no pages of output");
+        }
+        return Ok(());
+    }
     let xdv = rutex::xdv::write_xdv(&document)
         .with_context(|| format!("cannot serialize XDV for {}", cli.input.display()))?;
     if cli.xdv {

@@ -10,7 +10,9 @@
 
 #![warn(missing_docs)]
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::{Rc, Weak};
 
 pub mod boxes;
 pub mod fonts;
@@ -27,6 +29,73 @@ pub use rutex_core::{
 pub use rutex_fontdb::FontSearcher;
 pub use rutex_macros::{Error, Position, Result, expand, lexer};
 pub use rutex_primitives as primitives;
+
+struct CatalogFontMetrics {
+    catalog: RefCell<FontCatalog>,
+}
+
+struct AccumulatorQueries {
+    accumulator: Weak<RefCell<layout::LayoutAccumulator>>,
+}
+
+impl expand::LayoutQueryProvider for AccumulatorQueries {
+    fn integer(&self, name: &str) -> std::result::Result<Option<i32>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(None);
+        };
+        accumulator
+            .borrow_mut()
+            .query_integer(name)
+            .map_err(|error| error.to_string())
+    }
+
+    fn dimension(&self, name: &str) -> std::result::Result<Option<rutex_core::Scaled>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(None);
+        };
+        accumulator
+            .borrow_mut()
+            .query_dimension(name)
+            .map_err(|error| error.to_string())
+    }
+
+    fn take_ready_page(&self) -> std::result::Result<Option<(rutex_core::BoxNode, i32)>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(None);
+        };
+        let page = accumulator.borrow_mut().take_ready_page();
+        Ok(page.map(|(page, penalty)| {
+            let node = layout::vbox_to_box_node(
+                &page.content,
+                BoxKind::Vertical,
+                rutex_core::Scaled::ZERO,
+                rutex_core::Scaled::ZERO,
+                page.content.width,
+            );
+            (node, penalty)
+        }))
+    }
+
+    fn tokens(&self, name: &str) -> std::result::Result<Option<Vec<lexer::Token>>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(None);
+        };
+        Ok(accumulator.borrow().query_tokens(name))
+    }
+}
+
+impl expand::FontMetricProvider for CatalogFontMetrics {
+    fn fontdimen(
+        &self,
+        font: &expand::FontSpec,
+        index: u8,
+    ) -> std::result::Result<Option<rutex_core::Scaled>, String> {
+        let mut catalog = self.catalog.borrow_mut();
+        let (_, face, size) = layout::resolve_font(&mut catalog, font, Position::default())
+            .map_err(|error| error.to_string())?;
+        Ok(face.fontdimen(index, size))
+    }
+}
 
 /// Typesets source into pages and the font catalog needed to serialize them.
 ///
@@ -45,45 +114,43 @@ pub fn typeset_in_dir(
     options: &RenderOptions,
 ) -> Result<Document> {
     let mut diagnostics = DiagnosticSink::new();
-    let mut accumulator = layout::LayoutAccumulator::new(options);
-    let mut session = expand::expand_source_in_dir_with_session(
+    let accumulator = Rc::new(RefCell::new(layout::LayoutAccumulator::new(options)));
+    let font_metrics = CatalogFontMetrics {
+        catalog: RefCell::new(FontCatalog::new(options.clone())),
+    };
+    let layout_queries = AccumulatorQueries {
+        accumulator: Rc::downgrade(&accumulator),
+    };
+    let mut session = expand::expand_source_in_dir_with_session_and_providers(
         source,
         base_dir,
-        &mut |event| accumulator.push(&event),
+        &mut |event| accumulator.borrow_mut().push(&event),
         &mut diagnostics,
+        Some(Box::new(font_metrics)),
+        Some(Box::new(layout_queries)),
     )?;
     let uses_output_routine = session.has_output_routine();
-    let current_font = accumulator.current_font();
-    let preliminary = accumulator.finish()?;
+    if uses_output_routine {
+        accumulator.borrow_mut().flush_final_page()?;
+        session.flush_ready_pages(
+            &mut |event| accumulator.borrow_mut().push(&event),
+            &mut diagnostics,
+        )?;
+    }
     let mut collected = diagnostics.into_entries();
+    let accumulator = Rc::try_unwrap(accumulator)
+        .ok()
+        .expect("layout query provider holds only a weak reference");
+    let accumulator = accumulator.into_inner();
     let mut document = if uses_output_routine {
-        let mut output = layout::LayoutAccumulator::new(options);
-        output.inherit_output_state(preliminary.fonts.clone(), preliminary.mag, current_font);
-        let mut output_diagnostics = DiagnosticSink::new();
-        for page in &preliminary.pages {
-            let content = layout::vbox_to_box_node(
-                &page.content,
-                BoxKind::Vertical,
-                rutex_core::Scaled::ZERO,
-                rutex_core::Scaled::ZERO,
-                page.content.width,
-            );
-            output.seed_box_register(255, content.clone());
-            session.set_box_register(255, content);
-            session
-                .run_output_routine(&mut |event| output.push(&event), &mut output_diagnostics)?;
-        }
-        let mut shipped = output.finish_shipped()?;
-        shipped
-            .diagnostics
-            .extend(output_diagnostics.into_entries());
-        collected.extend(preliminary.diagnostics);
-        shipped
+        accumulator.finish_shipped()?
     } else {
-        preliminary
+        accumulator.finish()?
     };
     collected.append(&mut document.diagnostics);
-    collected.sort_by_key(|diagnostic| (diagnostic.position.line, diagnostic.position.column));
+    if !uses_output_routine {
+        collected.sort_by_key(|diagnostic| (diagnostic.position.line, diagnostic.position.column));
+    }
     document.diagnostics = collected;
     Ok(document)
 }

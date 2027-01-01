@@ -3,7 +3,7 @@
 //! Layout converts semantic events into scaled-point boxes. Text runs use TFM
 //! metrics and ligature/kern programs from the selected Type 1 font face.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use rutex_core::{
     BoxKind, BoxNode, Diagnostic, DiagnosticLevel, GlyphNode, LeaderNode, Mode, Node, NodeList,
 };
 pub use rutex_macros::LayoutSettings;
-use rutex_macros::{Error, Position, Result};
+use rutex_macros::{Error, Position, Result, Token};
 use rutex_math::{LimitsMode, MathList, MathSpacing, Mu, MuGlue, Style};
 
 use crate::boxes::{
@@ -27,7 +27,8 @@ use crate::expand::{
 use crate::fonts::{FontCatalog, FontFace, FontId, RenderOptions, ShapedItem};
 use crate::hyphenation::{HyphenationPatterns, Hyphenator, break_positions_with_dictionary};
 use crate::linebreak::{
-    LineBreakOptions, LineBreakWorkspace, break_paragraph_with_hyphenation, try_first_pass_with,
+    LineBreakOptions, LineBreakWorkspace, LineGlue, LineShape, break_paragraph_with_hyphenation,
+    try_first_pass_with,
 };
 
 /// Width of the 210 mm A4 output page in TeX scaled points.
@@ -39,10 +40,12 @@ pub const MARGIN: Scaled = Scaled::from_sp(4_736_287);
 // Fixed folio placement is an explicit rutex output feature, independent of
 // text parameters supplied by a format.
 const FOOTLINE_SKIP: Scaled = Scaled::whole_points(24);
+const NO_INTERLINE_DEPTH: Scaled = Scaled::from_sp(-65_536_000);
 
 #[derive(Debug, Clone, Copy)]
 struct LayoutParameters {
-    top_skip: Scaled,
+    top_skip: OrderedGlue,
+    split_top_skip: OrderedGlue,
     lineskip: Scaled,
     lineskiplimit: Scaled,
     script_space: Scaled,
@@ -50,6 +53,7 @@ struct LayoutParameters {
     delimiter_shortfall: Scaled,
     delimiter_factor: i32,
     box_max_depth: Scaled,
+    split_max_depth: Scaled,
     above_display_skip: OrderedGlue,
     above_display_short_skip: OrderedGlue,
     below_display_skip: OrderedGlue,
@@ -59,7 +63,8 @@ struct LayoutParameters {
 impl Default for LayoutParameters {
     fn default() -> Self {
         Self {
-            top_skip: Scaled::ZERO,
+            top_skip: OrderedGlue::fixed(Scaled::ZERO),
+            split_top_skip: OrderedGlue::fixed(Scaled::ZERO),
             lineskip: Scaled::ZERO,
             lineskiplimit: Scaled::ZERO,
             script_space: Scaled::ZERO,
@@ -67,6 +72,7 @@ impl Default for LayoutParameters {
             delimiter_shortfall: Scaled::ZERO,
             delimiter_factor: 0,
             box_max_depth: Scaled::from_sp(i64::from(i32::MAX)),
+            split_max_depth: Scaled::from_sp(i64::from(i32::MAX)),
             above_display_skip: OrderedGlue::fixed(Scaled::ZERO),
             above_display_short_skip: OrderedGlue::fixed(Scaled::ZERO),
             below_display_skip: OrderedGlue::fixed(Scaled::ZERO),
@@ -106,7 +112,7 @@ pub struct Document {
 struct Segment {
     lines: Vec<HBox>,
     gap_after: OrderedGlue,
-    baseline_skip: Scaled,
+    baseline_skip: OrderedGlue,
     vsize: Scaled,
     hsize: Scaled,
 }
@@ -128,8 +134,10 @@ struct DisplayBlock {
     vsize: Scaled,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum FlowBlock {
     Paragraph(ParagraphJob),
+    Prebroken(FlowSegment),
     Display(DisplayBlock),
     Vertical {
         material: VerticalMaterial,
@@ -171,13 +179,49 @@ const PARALLEL_PARAGRAPH_THRESHOLD: usize = 16;
 
 struct ParagraphJob {
     content: ParagraphContent,
-    par_indent: Scaled,
     target_width: Scaled,
     options: LineBreakOptions,
     gap_after: OrderedGlue,
-    baseline_skip: Scaled,
+    baseline_skip: OrderedGlue,
     vsize: Scaled,
     hsize: Scaled,
+    paragraph_glues: ParagraphGlues,
+    ragged_last: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ParagraphGlues {
+    baseline_skip: OrderedGlue,
+    left_skip: OrderedGlue,
+    right_skip: OrderedGlue,
+    space_skip: OrderedGlue,
+    x_space_skip: OrderedGlue,
+    par_fill_skip: OrderedGlue,
+    hang_indent: Scaled,
+    hang_after: i32,
+    parshape: Vec<(Scaled, Scaled)>,
+}
+
+impl Default for ParagraphGlues {
+    fn default() -> Self {
+        Self {
+            baseline_skip: OrderedGlue::fixed(Scaled::ZERO),
+            left_skip: OrderedGlue::fixed(Scaled::ZERO),
+            right_skip: OrderedGlue::fixed(Scaled::ZERO),
+            space_skip: OrderedGlue::fixed(Scaled::ZERO),
+            x_space_skip: OrderedGlue::fixed(Scaled::ZERO),
+            par_fill_skip: OrderedGlue::with_orders(
+                Scaled::ZERO,
+                Scaled::from_sp(65_536),
+                crate::boxes::GlueOrder::Fil,
+                Scaled::ZERO,
+                crate::boxes::GlueOrder::Normal,
+            ),
+            hang_indent: Scaled::ZERO,
+            hang_after: 1,
+            parshape: Vec::new(),
+        }
+    }
 }
 
 impl ParagraphJob {
@@ -188,21 +232,37 @@ impl ParagraphJob {
         workspace: &mut LineBreakWorkspace,
     ) -> Result<Segment> {
         let normal = finalize_items(
-            self.content.materialize_normal(shapes, self.par_indent),
+            self.content.materialize_normal(shapes),
             self.options.ex_hyphen_penalty,
         );
         let has_internal_forced_break = normal.iter().take(normal.len().saturating_sub(1)).any(
             |item| matches!(item, HItem::Penalty(penalty) if *penalty <= FORCED_BREAK_PENALTY),
         );
+        let line_glue = LineGlue {
+            left: self.paragraph_glues.left_skip,
+            right: self.paragraph_glues.right_skip,
+            parfill: self.paragraph_glues.par_fill_skip,
+        };
+        let line_shape = LineShape {
+            hsize: self.target_width,
+            hang_indent: self.paragraph_glues.hang_indent,
+            hang_after: self.paragraph_glues.hang_after,
+            parshape: &self.paragraph_glues.parshape,
+        };
         let lines = if !has_internal_forced_break
-            && let Some(lines) =
-                try_first_pass_with(&normal, self.target_width, true, self.options, workspace)
-        {
+            && let Some(lines) = try_first_pass_with(
+                &normal,
+                self.target_width,
+                self.ragged_last,
+                self.options,
+                line_glue,
+                line_shape,
+                workspace,
+            ) {
             lines
         } else {
             let alternate = finalize_items(
-                self.content
-                    .materialize_alternate(fonts, shapes, self.par_indent)?,
+                self.content.materialize_alternate(fonts, shapes)?,
                 self.options.ex_hyphen_penalty,
             );
             break_paragraph_with_hyphenation(
@@ -210,6 +270,9 @@ impl ParagraphJob {
                 Some(&alternate),
                 self.target_width,
                 self.options,
+                self.ragged_last,
+                line_glue,
+                line_shape,
                 workspace,
             )
         };
@@ -232,12 +295,8 @@ struct ParagraphContent {
 }
 
 impl ParagraphContent {
-    fn materialize_normal(&self, shapes: &ShapeStore, par_indent: Scaled) -> Vec<HItem> {
-        let extra = 2 + usize::from(par_indent != Scaled::ZERO);
-        let mut items = Vec::with_capacity(self.normal_len + extra);
-        if par_indent != Scaled::ZERO {
-            items.push(HItem::Kern(par_indent));
-        }
+    fn materialize_normal(&self, shapes: &ShapeStore) -> Vec<HItem> {
+        let mut items = Vec::with_capacity(self.normal_len + 2);
         for part in &self.parts {
             match part {
                 ParagraphPart::Fixed(item) => items.push(item.clone()),
@@ -253,12 +312,8 @@ impl ParagraphContent {
         &self,
         fonts: &FontCatalog,
         shapes: &ShapeStore,
-        par_indent: Scaled,
     ) -> Result<Vec<HItem>> {
         let mut items = Vec::with_capacity(self.normal_len + 16);
-        if par_indent != Scaled::ZERO {
-            items.push(HItem::Kern(par_indent));
-        }
         for part in &self.parts {
             let ParagraphPart::Run(run) = part else {
                 if let ParagraphPart::Fixed(item) = part {
@@ -354,6 +409,11 @@ struct ParagraphBuilder {
     pending_nodes: NodeList,
     pending_codes: Vec<u8>,
     manual_word_prefix: bool,
+    space_skip: OrderedGlue,
+    x_space_skip: OrderedGlue,
+    paragraph_glues: ParagraphGlues,
+    paragraph_glues_stack: Vec<ParagraphGlues>,
+    last_badness: i32,
 }
 
 #[derive(Clone)]
@@ -362,6 +422,30 @@ struct ResolvedFont {
     id: FontId,
     face: Arc<FontFace>,
     size: Scaled,
+}
+
+fn glue_is_zero(glue: OrderedGlue) -> bool {
+    glue.width == Scaled::ZERO && glue.stretch == Scaled::ZERO && glue.shrink == Scaled::ZERO
+}
+
+fn added_is_finite(glue: OrderedGlue) -> bool {
+    glue.stretch_order == rutex_core::GlueOrder::Normal
+        && glue.shrink_order == rutex_core::GlueOrder::Normal
+}
+
+fn effective_space_glue(
+    resolved: &ResolvedFont,
+    factor: i32,
+    space_skip: OrderedGlue,
+    x_space_skip: OrderedGlue,
+) -> OrderedGlue {
+    if factor >= 2000 && !glue_is_zero(x_space_skip) {
+        x_space_skip
+    } else if !glue_is_zero(space_skip) {
+        space_skip
+    } else {
+        OrderedGlue::from_glue(resolved.face.space_glue(resolved.size, factor))
+    }
 }
 
 const SHAPE_CACHE_LIMIT: usize = 8_192;
@@ -393,6 +477,11 @@ impl ParagraphBuilder {
             pending_nodes: NodeList::new(),
             pending_codes: Vec::new(),
             manual_word_prefix: false,
+            space_skip: OrderedGlue::fixed(Scaled::ZERO),
+            x_space_skip: OrderedGlue::fixed(Scaled::ZERO),
+            paragraph_glues: ParagraphGlues::default(),
+            paragraph_glues_stack: Vec::new(),
+            last_badness: 0,
         }
     }
 
@@ -456,6 +545,33 @@ impl ParagraphBuilder {
             post_break: Box::new(NodeList::new()),
             no_break: Box::new(NodeList::new()),
         });
+        Ok(())
+    }
+
+    fn push_italic_correction(
+        &mut self,
+        fonts: &mut FontCatalog,
+        settings: &LayoutSettings,
+        hyphenator: &Hyphenator,
+    ) -> Result<()> {
+        self.flush_nodes(fonts, settings, hyphenator)?;
+        let correction = self.parts.iter().rev().find_map(|part| match part {
+            ParagraphPart::Fixed(HItem::Glyph(glyph)) => Some(glyph.italic_correction),
+            ParagraphPart::Run(run) => self.shapes.entries[run.shape as usize]
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    HItem::Glyph(glyph) => Some(glyph.italic_correction),
+                    _ => None,
+                }),
+            _ => None,
+        });
+        if let Some(correction) = correction
+            && correction != Scaled::ZERO
+        {
+            self.parts
+                .push(ParagraphPart::Fixed(HItem::Kern(correction)));
+        }
         Ok(())
     }
 
@@ -714,6 +830,8 @@ impl ParagraphBuilder {
     fn begin_group(&mut self) {
         self.font_stack
             .push((self.font.clone(), self.font_position));
+        self.paragraph_glues_stack
+            .push(self.paragraph_glues.clone());
     }
 
     fn end_group(
@@ -722,6 +840,11 @@ impl ParagraphBuilder {
         settings: &LayoutSettings,
         hyphenator: &Hyphenator,
     ) -> Result<()> {
+        if let Some(glues) = self.paragraph_glues_stack.pop() {
+            self.space_skip = glues.space_skip;
+            self.x_space_skip = glues.x_space_skip;
+            self.paragraph_glues = glues;
+        }
         if let Some((font, position)) = self.font_stack.pop()
             && self.font != font
         {
@@ -766,19 +889,24 @@ impl ParagraphBuilder {
                         continue;
                     }
                     let resolved = self.resolve_current(fonts)?;
-                    let added = resolved.face.space_glue(resolved.size, factor);
+                    let added =
+                        effective_space_glue(&resolved, factor, self.space_skip, self.x_space_skip);
                     let merged = if let Some(ParagraphPart::Fixed(item)) = self.parts.last_mut() {
                         match item {
-                            HItem::Glue(existing) => {
+                            HItem::Glue(existing) if added_is_finite(added) => {
                                 existing.width += added.width;
                                 existing.stretch += added.stretch;
                                 existing.shrink += added.shrink;
                                 true
                             }
+                            HItem::Glue(existing) => {
+                                *item = HItem::OrderedGlue(
+                                    OrderedGlue::from_glue(*existing).adding(added),
+                                );
+                                true
+                            }
                             HItem::OrderedGlue(existing) => {
-                                existing.width += added.width;
-                                existing.stretch += added.stretch;
-                                existing.shrink += added.shrink;
+                                *existing = existing.adding(added);
                                 true
                             }
                             _ => false,
@@ -787,7 +915,8 @@ impl ParagraphBuilder {
                         false
                     };
                     if !merged {
-                        self.parts.push(ParagraphPart::Fixed(HItem::Glue(added)));
+                        self.parts
+                            .push(ParagraphPart::Fixed(HItem::from_ordered_glue(added)));
                     }
                 }
                 Node::Discretionary {
@@ -986,7 +1115,7 @@ impl ParagraphBuilder {
             exceptions: mem::take(&mut self.exceptions),
             normal_len,
         };
-        let mut items = content.materialize_normal(&self.shapes, Scaled::ZERO);
+        let mut items = content.materialize_normal(&self.shapes);
         self.parts = Vec::with_capacity(parts_capacity);
         self.source_codes = Vec::with_capacity(codes_capacity);
         self.patterns = Vec::with_capacity(patterns_capacity);
@@ -999,8 +1128,11 @@ impl ParagraphBuilder {
                 BoxSize::Spread(delta) => boxed.width + delta,
             };
             fit_horizontal_glue(&mut items, boxed.width, target);
+            self.last_badness = horizontal_badness(&items, boxed.width, target);
             boxed.items = items;
             boxed.width = target;
+        } else {
+            self.last_badness = 0;
         }
         Ok(boxed)
     }
@@ -1032,7 +1164,7 @@ impl ParagraphBuilder {
         fonts: &mut FontCatalog,
         hyphenator: &Hyphenator,
         gap_after: OrderedGlue,
-        par_indent: Scaled,
+        ragged_last: bool,
     ) -> Result<Option<ParagraphJob>> {
         self.flush_run(fonts, settings, hyphenator)?;
         trim_trailing_parts(&mut self.parts);
@@ -1067,9 +1199,12 @@ impl ParagraphBuilder {
         self.source_codes = Vec::with_capacity(codes_capacity);
         self.patterns = Vec::with_capacity(patterns_capacity);
         self.exceptions = Vec::with_capacity(exceptions_capacity);
+        let paragraph_glues = self.paragraph_glues.clone();
+        self.paragraph_glues.hang_indent = Scaled::ZERO;
+        self.paragraph_glues.hang_after = 1;
+        self.paragraph_glues.parshape.clear();
         Ok(Some(ParagraphJob {
             content,
-            par_indent,
             target_width: settings.hsize,
             options: LineBreakOptions {
                 pretolerance: settings.pretolerance,
@@ -1084,9 +1219,11 @@ impl ParagraphBuilder {
                 looseness: settings.looseness,
             },
             gap_after,
-            baseline_skip: settings.baseline_skip,
+            baseline_skip: paragraph_glues.baseline_skip,
             vsize: settings.vsize,
             hsize: settings.hsize,
+            paragraph_glues,
+            ragged_last,
         }))
     }
 }
@@ -1503,40 +1640,69 @@ fn measure_vbox_items(items: Vec<VItem>, width: Scaled) -> VBox {
     }
 }
 
-fn split_vbox_node(node: &BoxNode, target_height: Scaled) -> Result<(BoxNode, Option<BoxNode>)> {
+fn append_vbox_node(existing: Option<&BoxNode>, appended: BoxNode) -> BoxNode {
+    let Some(existing) = existing else {
+        return appended;
+    };
+    let kind = appended.kind;
+    if !existing.kind.is_vertical() || !kind.is_vertical() {
+        return appended;
+    }
+    let (Ok(existing), Ok(appended)) =
+        (vbox_from_box_node(existing), vbox_from_box_node(&appended))
+    else {
+        return appended;
+    };
+    let width = existing.width.max(appended.width);
+    let mut items = existing.items;
+    items.extend(appended.items);
+    let merged = measure_vbox_items(items, width);
+    vbox_to_box_node(&merged, kind, Scaled::ZERO, Scaled::ZERO, merged.width)
+}
+
+fn split_vbox_node(
+    node: &BoxNode,
+    target_height: Scaled,
+    params: &LayoutParameters,
+) -> Result<(BoxNode, Option<BoxNode>)> {
     let source = vbox_from_box_node(node)?;
-    let mut top = Vec::new();
-    let mut bottom = Vec::new();
-    let mut extent = Scaled::ZERO;
-    let mut saw_box = false;
-    let mut split_index = source.items.len();
+    let mut best: Option<(i64, usize, usize)> = None;
     for (index, item) in source.items.iter().enumerate() {
-        let item_extent = vitem_vertical_extent(item);
-        let is_box = matches!(
-            item,
-            VItem::HBox(_) | VItem::VBox(_) | VItem::Rule { .. } | VItem::Positioned { .. }
-        );
-        if saw_box && extent + item_extent > target_height {
-            split_index = index;
+        let (top_end, remainder_start, penalty, legal) = match item {
+            VItem::Penalty(value) if *value < 10_000 => (index, index + 1, *value, true),
+            VItem::Glue(_) | VItem::OrderedGlue(_) | VItem::Leader { .. } => (
+                index,
+                index + 1,
+                0,
+                index > 0 && is_nondiscardable(&source.items[index - 1]),
+            ),
+            _ => (index, index, 0, false),
+        };
+        if !legal || top_end == 0 || !source.items[..top_end].iter().any(is_page_content) {
+            continue;
+        }
+        if penalty <= FORCED_BREAK_PENALTY {
+            best = Some((i64::from(penalty), top_end, remainder_start));
             break;
         }
-        extent += item_extent;
-        if is_box {
-            saw_box = true;
+        let (height, stretch, shrink) = page_glue_totals(&source.items[..top_end]);
+        let badness = page_badness(height, stretch, shrink, target_height);
+        let cost = i64::from(badness) + i64::from(penalty);
+        if best.is_none_or(|(best_cost, _, _)| cost <= best_cost) {
+            best = Some((cost, top_end, remainder_start));
         }
     }
-    top.extend(source.items[..split_index].iter().cloned());
-    bottom.extend(source.items[split_index..].iter().cloned());
-    while matches!(
-        top.last(),
-        Some(VItem::Glue(_) | VItem::OrderedGlue(_) | VItem::Penalty(_))
-    ) {
-        if let Some(item) = top.pop() {
-            bottom.insert(0, item);
-        }
-    }
+
+    let (top_end, remainder_start) = best
+        .map(|(_, top_end, remainder_start)| (top_end, remainder_start))
+        .unwrap_or((source.items.len(), source.items.len()));
+    let mut top = source.items[..top_end].to_vec();
+    let target_height = target_height.max(Scaled::ZERO);
+    let (natural_height, _, _) = page_glue_totals(&top);
+    fit_vertical_glue(&mut top, natural_height, target_height);
     let mut top_box = measure_vbox_items(top, source.width);
-    top_box.height = target_height.max(Scaled::ZERO);
+    top_box.height = target_height;
+    top_box.depth = top_box.depth.min(params.split_max_depth);
     let top_node = vbox_to_box_node(
         &top_box,
         BoxKind::Vertical,
@@ -1544,6 +1710,22 @@ fn split_vbox_node(node: &BoxNode, target_height: Scaled) -> Result<(BoxNode, Op
         Scaled::ZERO,
         top_box.width,
     );
+    let mut bottom = source.items[remainder_start..].to_vec();
+    while matches!(
+        bottom.first(),
+        Some(VItem::Glue(_) | VItem::OrderedGlue(_) | VItem::Kern(_) | VItem::Penalty(_))
+    ) {
+        bottom.remove(0);
+    }
+    if let Some(height) = bottom.first().and_then(vitem_box_height)
+        && params.split_top_skip.width > height
+    {
+        let glue = OrderedGlue {
+            width: params.split_top_skip.width - height,
+            ..params.split_top_skip
+        };
+        bottom.insert(0, VItem::from_ordered_glue(glue));
+    }
     let remainder = if bottom.is_empty() {
         None
     } else {
@@ -1771,7 +1953,7 @@ fn finalize_items(mut items: Vec<HItem>, ex_hyphen_penalty: i32) -> Vec<HItem> {
     items
 }
 
-fn resolve_font(
+pub(crate) fn resolve_font(
     fonts: &mut FontCatalog,
     spec: &FontSpec,
     position: Position,
@@ -3593,8 +3775,24 @@ fn sized_glyph(font: FontId, size: Scaled, shaped: crate::fonts::ShapedGlyph) ->
     }
 }
 
+fn materialize_flow(
+    flow: FlowBlock,
+    fonts: &FontCatalog,
+    shapes: &ShapeStore,
+    workspace: &mut LineBreakWorkspace,
+) -> Result<FlowSegment> {
+    match flow {
+        FlowBlock::Paragraph(job) => job
+            .into_segment(fonts, shapes, workspace)
+            .map(FlowSegment::Paragraph),
+        FlowBlock::Prebroken(segment) => Ok(segment),
+        FlowBlock::Display(display) => Ok(FlowSegment::Display(display)),
+        FlowBlock::Vertical { material, vsize } => Ok(FlowSegment::Vertical { material, vsize }),
+    }
+}
+
 struct Paginator {
-    pages: Vec<Page>,
+    pages: VecDeque<(Page, i32)>,
     items: Vec<VItem>,
     params: LayoutParameters,
     used_extent: Scaled,
@@ -3608,7 +3806,7 @@ struct Paginator {
 impl Paginator {
     fn new(params: LayoutParameters) -> Self {
         Self {
-            pages: Vec::new(),
+            pages: VecDeque::new(),
             items: Vec::new(),
             params,
             used_extent: Scaled::ZERO,
@@ -3620,47 +3818,91 @@ impl Paginator {
         }
     }
 
+    fn take_ready_page(&mut self) -> Option<(Page, i32)> {
+        self.pages.pop_front()
+    }
+
+    fn page_dimension(&self, name: &str) -> Option<Scaled> {
+        let (_, stretch, shrink) = page_glue_totals(&self.items);
+        Some(match name {
+            "pagegoal" => {
+                if self.items.is_empty() {
+                    Scaled::ZERO
+                } else {
+                    self.page_vsize
+                }
+            }
+            "pagetotal" => self.used_extent,
+            "pagedepth" => self.last_depth.unwrap_or(Scaled::ZERO),
+            "pageshrink" => Scaled::from_sp(shrink.iter().sum()),
+            "pagestretch" => Scaled::from_sp(stretch[0]),
+            "pagefilstretch" => Scaled::from_sp(stretch[1]),
+            "pagefillstretch" => Scaled::from_sp(stretch[2]),
+            "pagefilllstretch" => Scaled::from_sp(stretch[3]),
+            _ => return None,
+        })
+    }
+
+    fn recompute_metrics(&mut self) {
+        self.used_extent = self.items.iter().map(vitem_vertical_extent).sum();
+        self.last_depth = self.items.iter().rev().find_map(vitem_box_depth);
+        self.content_width = self
+            .items
+            .iter()
+            .filter_map(vitem_horizontal_width)
+            .max()
+            .unwrap_or(Scaled::ZERO);
+        self.last_line_width = self
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                VItem::HBox(line) => Some(line.width),
+                _ => None,
+            })
+            .unwrap_or(Scaled::ZERO);
+    }
+
     fn push_line(
         &mut self,
         line: HBox,
         gap_after: OrderedGlue,
-        baseline_skip: Scaled,
+        baseline_skip: OrderedGlue,
         vsize: Scaled,
         hsize: Scaled,
     ) {
-        let mut vertical_gap = None;
-        if let Some(previous_depth) = self.last_depth {
-            let baseline_gap = baseline_skip - previous_depth - line.height;
-            let gap = if baseline_gap < self.params.lineskiplimit {
-                self.params.lineskip
+        if let Some(previous_depth) = self.last_depth
+            && previous_depth > NO_INTERLINE_DEPTH
+        {
+            let baseline_gap = baseline_skip.width - previous_depth - line.height;
+            let interline = if baseline_gap < self.params.lineskiplimit {
+                OrderedGlue::fixed(self.params.lineskip)
             } else {
-                baseline_gap
-            } + self.pending_extra_gap.width;
-            let projected_extent = self.used_extent + gap + line.height + line.depth;
-            if projected_extent <= vsize {
-                vertical_gap = Some(OrderedGlue::with_orders(
-                    gap,
-                    self.pending_extra_gap.stretch,
-                    self.pending_extra_gap.stretch_order,
-                    self.pending_extra_gap.shrink,
-                    self.pending_extra_gap.shrink_order,
-                ));
-            } else {
-                self.publish_page(true);
+                OrderedGlue {
+                    width: baseline_gap,
+                    ..baseline_skip
+                }
+            };
+            let gap = interline.adding(self.pending_extra_gap);
+            if gap.width != Scaled::ZERO
+                || gap.stretch != Scaled::ZERO
+                || gap.shrink != Scaled::ZERO
+            {
+                self.used_extent += gap.width;
+                self.items.push(VItem::from_ordered_glue(gap));
             }
         }
-
         if self.last_depth.is_none() {
             self.page_vsize = vsize;
-            if self.params.top_skip > line.height {
-                let top_gap = self.params.top_skip - line.height;
-                self.used_extent += top_gap;
-                self.items
-                    .push(VItem::from_ordered_glue(OrderedGlue::fixed(top_gap)));
+            if self.params.top_skip.width > line.height {
+                let top_gap = self.params.top_skip.width - line.height;
+                let glue = OrderedGlue {
+                    width: top_gap,
+                    ..self.params.top_skip
+                };
+                self.used_extent += glue.width;
+                self.items.push(VItem::from_ordered_glue(glue));
             }
-        } else if let Some(gap) = vertical_gap {
-            self.used_extent += gap.width;
-            self.items.push(VItem::from_ordered_glue(gap));
         }
         self.used_extent += line.height + line.depth;
         self.last_depth = Some(line.depth);
@@ -3682,12 +3924,14 @@ impl Paginator {
         self.content_width = self.content_width.max(hsize);
         self.last_line_width = self
             .items
-            .last()
-            .and_then(|item| match item {
-                VItem::HBox(boxed) => Some(boxed.width),
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                VItem::HBox(line) => Some(line.width),
                 _ => None,
             })
             .unwrap_or(Scaled::ZERO);
+        self.break_overfull_pages();
     }
 
     fn push_display(&mut self, display: DisplayBlock) {
@@ -3728,23 +3972,11 @@ impl Paginator {
                 baseline_gap
             }
         });
-        let display_extent: Scaled = above.width
-            + interline_gap.unwrap_or(Scaled::ZERO)
-            + display
-                .rows
-                .iter()
-                .map(|row| row.height + row.depth)
-                .sum::<Scaled>()
-            + display.row_gaps.iter().map(|gap| gap.width).sum::<Scaled>();
-        if self.last_depth.is_some() && self.used_extent + display_extent > display.vsize {
-            self.publish_page(true);
-        }
         if self.last_depth.is_none() {
             self.page_vsize = display.vsize;
-            self.used_extent += self.params.top_skip;
-            self.items.push(VItem::from_ordered_glue(OrderedGlue::fixed(
-                self.params.top_skip,
-            )));
+            self.used_extent += self.params.top_skip.width;
+            self.items
+                .push(VItem::from_ordered_glue(self.params.top_skip));
         }
         self.items.push(VItem::Penalty(display.pre_penalty));
         self.used_extent += above.width;
@@ -3778,27 +4010,41 @@ impl Paginator {
         self.used_extent += below.width;
         self.items.push(VItem::from_ordered_glue(below));
         self.pending_extra_gap = OrderedGlue::fixed(Scaled::ZERO);
+        self.break_overfull_pages();
     }
 
     fn push_vertical_glue(&mut self, glue: OrderedGlue, vsize: Scaled) {
+        if !self.items.iter().any(is_page_content) {
+            self.discard_top_material();
+            return;
+        }
         if self.items.is_empty() {
             self.page_vsize = vsize;
         }
         self.flush_pending_gap();
         self.used_extent += glue.width;
         self.items.push(VItem::from_ordered_glue(glue));
+        self.break_overfull_pages();
     }
 
     fn push_vertical_kern(&mut self, width: Scaled, vsize: Scaled) {
+        if !self.items.iter().any(is_page_content) {
+            self.discard_top_material();
+            return;
+        }
         if self.items.is_empty() {
             self.page_vsize = vsize;
         }
         self.flush_pending_gap();
         self.used_extent += width;
         self.items.push(VItem::Kern(width));
+        self.break_overfull_pages();
     }
 
     fn push_vertical_rule(&mut self, width: Scaled, height: Scaled, depth: Scaled, vsize: Scaled) {
+        if !self.items.iter().any(is_page_content) {
+            self.discard_top_material();
+        }
         if self.items.is_empty() {
             self.page_vsize = vsize;
         }
@@ -3811,20 +4057,37 @@ impl Paginator {
             height,
             depth,
         });
+        self.break_overfull_pages();
     }
 
     fn push_vertical_penalty(&mut self, value: i32, vsize: Scaled) {
+        if !self.items.iter().any(is_page_content) {
+            self.discard_top_material();
+            return;
+        }
         if value <= FORCED_BREAK_PENALTY {
             if self.page_vsize == Scaled::ZERO {
                 self.page_vsize = vsize;
             }
-            self.publish_page(true);
+            self.items.push(VItem::Penalty(value));
+            self.publish_at(self.items.len(), value, true);
             return;
         }
         if self.items.is_empty() {
             self.page_vsize = vsize;
         }
         self.items.push(VItem::Penalty(value));
+    }
+
+    fn discard_top_material(&mut self) {
+        if !self.items.iter().any(is_page_content) {
+            self.items.clear();
+            self.used_extent = Scaled::ZERO;
+            self.last_depth = None;
+            self.content_width = Scaled::ZERO;
+            self.last_line_width = Scaled::ZERO;
+            self.pending_extra_gap = OrderedGlue::fixed(Scaled::ZERO);
+        }
     }
 
     fn flush_pending_gap(&mut self) {
@@ -3837,14 +4100,71 @@ impl Paginator {
         }
         self.used_extent += gap.width;
         self.items.push(VItem::from_ordered_glue(gap));
+        self.break_overfull_pages();
     }
 
-    fn publish_page(&mut self, justify: bool) {
-        if self.items.is_empty() {
+    fn break_overfull_pages(&mut self) {
+        loop {
+            if self.items.is_empty() || self.page_vsize == Scaled::ZERO {
+                return;
+            }
+            let natural_height = self.used_extent - self.last_depth.unwrap_or(Scaled::ZERO);
+            if natural_height <= self.page_vsize {
+                return;
+            }
+            let Some((end, penalty)) = self.best_breakpoint() else {
+                self.publish_at(self.items.len(), 0, true);
+                continue;
+            };
+            self.publish_at(end, penalty, true);
+        }
+    }
+
+    fn best_breakpoint(&self) -> Option<(usize, i32)> {
+        let mut best: Option<(i64, usize, i32)> = None;
+        for (index, item) in self.items.iter().enumerate() {
+            let (end, penalty, legal) = match item {
+                VItem::Penalty(value) if *value < 10_000 => (index + 1, *value, true),
+                VItem::Glue(_) | VItem::OrderedGlue(_) | VItem::Leader { .. } => {
+                    let legal = index > 0 && is_nondiscardable(&self.items[index - 1]);
+                    (index, 0, legal)
+                }
+                _ => (index, 0, false),
+            };
+            if !legal || end == 0 {
+                continue;
+            }
+            let top = &self.items[..end];
+            if !top.iter().any(is_page_content) {
+                continue;
+            }
+            let (natural_height, stretch, shrink) = page_glue_totals(top);
+            let badness = page_badness(natural_height, stretch, shrink, self.page_vsize);
+            let cost = i64::from(badness) + i64::from(penalty);
+            if best.is_none_or(|(best_cost, _, _)| cost <= best_cost) {
+                best = Some((cost, end, penalty));
+            }
+        }
+        best.map(|(_, end, penalty)| (end, penalty))
+    }
+
+    fn publish_at(&mut self, end: usize, penalty: i32, justify: bool) {
+        if end == 0 || end > self.items.len() {
             return;
         }
-        let depth = self.last_depth.unwrap_or(Scaled::ZERO);
-        let natural_height = self.used_extent - depth;
+        if !self.items[..end].iter().any(is_page_content) {
+            self.items.drain(..end);
+            self.recompute_metrics();
+            return;
+        }
+        let mut remainder = self.items.split_off(end);
+        let mut top = mem::take(&mut self.items);
+        let depth = top
+            .iter()
+            .rev()
+            .find_map(vitem_box_depth)
+            .unwrap_or(Scaled::ZERO);
+        let natural_height = top.iter().map(vitem_vertical_extent).sum::<Scaled>() - depth;
         let content_height = if justify {
             natural_height.max(self.page_vsize)
         } else {
@@ -3852,47 +4172,148 @@ impl Paginator {
         };
         let shortfall = content_height - natural_height;
         if shortfall > Scaled::ZERO {
-            stretch_vertical_glue(&mut self.items, shortfall);
-            self.used_extent += shortfall;
+            stretch_vertical_glue(&mut top, shortfall);
         }
+        let width = top
+            .iter()
+            .filter_map(vitem_horizontal_width)
+            .max()
+            .unwrap_or(self.content_width);
         let content = VBox {
-            width: self.content_width,
+            width,
             height: content_height,
             depth,
-            items: mem::take(&mut self.items),
+            items: top,
         };
-        self.pages.push(Page {
-            width: PAGE_WIDTH,
-            height: PAGE_HEIGHT,
-            content,
-            folio: None,
-            folio_baseline: PAGE_HEIGHT - MARGIN - self.page_vsize - FOOTLINE_SKIP,
-        });
-        self.used_extent = Scaled::ZERO;
-        self.last_depth = None;
+        self.pages.push_back((
+            Page {
+                width: PAGE_WIDTH,
+                height: PAGE_HEIGHT,
+                content,
+                folio: None,
+                folio_baseline: PAGE_HEIGHT - MARGIN - self.page_vsize - FOOTLINE_SKIP,
+            },
+            penalty,
+        ));
+        if let Some(first) = remainder.first()
+            && let Some(height) = vitem_box_height(first)
+            && self.params.top_skip.width > height
+        {
+            let top_gap = OrderedGlue {
+                width: self.params.top_skip.width - height,
+                ..self.params.top_skip
+            };
+            remainder.insert(0, VItem::from_ordered_glue(top_gap));
+        }
+        self.items = remainder;
         self.pending_extra_gap = OrderedGlue::fixed(Scaled::ZERO);
-        self.content_width = Scaled::ZERO;
-        self.last_line_width = Scaled::ZERO;
+        self.recompute_metrics();
+    }
+
+    fn flush_remaining(&mut self) {
+        self.break_overfull_pages();
+        if !self.items.is_empty() {
+            self.publish_at(self.items.len(), 0, false);
+        }
     }
 
     fn finish(mut self) -> Vec<Page> {
-        self.publish_page(false);
-        if self.pages.is_empty() {
-            self.pages.push(Page {
-                width: PAGE_WIDTH,
-                height: PAGE_HEIGHT,
-                content: VBox {
-                    width: Scaled::ZERO,
-                    height: Scaled::ZERO,
-                    depth: Scaled::ZERO,
-                    items: Vec::new(),
-                },
-                folio: None,
-                folio_baseline: PAGE_HEIGHT - MARGIN - self.page_vsize - FOOTLINE_SKIP,
-            });
-        }
-        self.pages
+        self.flush_remaining();
+        self.pages.into_iter().map(|(page, _)| page).collect()
     }
+}
+
+fn is_page_content(item: &VItem) -> bool {
+    matches!(
+        item,
+        VItem::HBox(_) | VItem::VBox(_) | VItem::Rule { .. } | VItem::Positioned { .. }
+    )
+}
+
+fn is_nondiscardable(item: &VItem) -> bool {
+    is_page_content(item)
+}
+
+fn vitem_box_depth(item: &VItem) -> Option<Scaled> {
+    match item {
+        VItem::HBox(line) => Some(line.depth),
+        VItem::VBox(inner) => Some(inner.depth),
+        VItem::Rule { depth, .. } => Some(*depth),
+        VItem::Positioned { boxed, shift, .. } => {
+            vitem_box_depth(boxed).map(|depth| depth - *shift)
+        }
+        _ => None,
+    }
+}
+
+fn vitem_box_height(item: &VItem) -> Option<Scaled> {
+    match item {
+        VItem::HBox(line) => Some(line.height),
+        VItem::VBox(inner) => Some(inner.height),
+        VItem::Rule { height, .. } => Some(*height),
+        VItem::Positioned { boxed, shift, .. } => vitem_box_height(boxed).map(|h| h + *shift),
+        _ => None,
+    }
+}
+
+fn vitem_horizontal_width(item: &VItem) -> Option<Scaled> {
+    match item {
+        VItem::HBox(line) => Some(line.width),
+        VItem::VBox(inner) => Some(inner.width),
+        VItem::Rule { width, .. } => Some(*width),
+        VItem::Positioned {
+            boxed, x_offset, ..
+        } => vitem_horizontal_width(boxed).map(|width| width + *x_offset),
+        _ => None,
+    }
+}
+
+fn page_glue_totals(items: &[VItem]) -> (Scaled, [i64; 4], [i64; 4]) {
+    let depth = items
+        .iter()
+        .rev()
+        .find_map(vitem_box_depth)
+        .unwrap_or(Scaled::ZERO);
+    let total = items.iter().map(vitem_vertical_extent).sum::<Scaled>();
+    let mut stretch = [0_i64; 4];
+    let mut shrink = [0_i64; 4];
+    for item in items {
+        if let Some(glue) = item.glue() {
+            stretch[usize::from(glue.stretch_order.rank())] =
+                stretch[usize::from(glue.stretch_order.rank())].saturating_add(glue.stretch.raw());
+            shrink[usize::from(glue.shrink_order.rank())] =
+                shrink[usize::from(glue.shrink_order.rank())].saturating_add(glue.shrink.raw());
+        }
+    }
+    (total - depth, stretch, shrink)
+}
+
+fn page_badness(height: Scaled, stretch: [i64; 4], shrink: [i64; 4], goal: Scaled) -> i32 {
+    let difference = goal.raw() - height.raw();
+    if difference == 0 {
+        return 0;
+    }
+    let (total, order) = if difference > 0 {
+        (0..4)
+            .rev()
+            .map(|rank| (stretch[rank], rank))
+            .find(|(amount, _)| *amount > 0)
+            .unwrap_or((0, 0))
+    } else {
+        let total = shrink.iter().sum::<i64>();
+        (total, 0)
+    };
+    if total <= 0 {
+        return 10_000;
+    }
+    if difference > 0 && order > 0 {
+        return 0;
+    }
+    let ratio = difference as f64 / total as f64;
+    if ratio < -1.0 {
+        return 10_000;
+    }
+    ((100.0 * ratio.abs().powi(3)).round() as i64).clamp(0, 10_000) as i32
 }
 
 fn stretch_vertical_glue(items: &mut [VItem], shortfall: Scaled) {
@@ -3971,6 +4392,29 @@ fn fit_horizontal_glue(items: &mut [HItem], natural: Scaled, target: Scaled) {
         remaining_difference -= delta;
         remaining_total -= component;
     }
+}
+
+fn horizontal_badness(items: &[HItem], natural: Scaled, target: Scaled) -> i32 {
+    let difference = target.raw() - natural.raw();
+    if difference == 0 {
+        return 0;
+    }
+    let stretch = difference > 0;
+    let Some(order) = (0..4)
+        .rev()
+        .find(|rank| horizontal_component_total(items, stretch, *rank as u8) > 0)
+    else {
+        return 10_000;
+    };
+    let total = horizontal_component_total(items, stretch, order as u8);
+    if total <= 0 {
+        return 10_000;
+    }
+    let ratio = difference as f64 / total as f64;
+    if ratio < -1.0 {
+        return 10_000;
+    }
+    ((100.0 * ratio.abs().powi(3)).round() as i64).clamp(0, 10_000) as i32
 }
 
 fn fit_vertical_glue(items: &mut [VItem], natural: Scaled, target: Scaled) {
@@ -4090,6 +4534,7 @@ struct HorizontalFrame {
     shipout: bool,
     capture: Option<BoxCapture>,
     register: Option<(u8, bool)>,
+    append: bool,
     detached: bool,
     builder: ParagraphBuilder,
     position: Position,
@@ -4102,6 +4547,7 @@ struct VerticalFrame {
     shipout: bool,
     capture: Option<BoxCapture>,
     register: Option<(u8, bool)>,
+    append: bool,
     detached: bool,
     builder: ParagraphBuilder,
     items: Vec<VItem>,
@@ -4109,6 +4555,7 @@ struct VerticalFrame {
     last_depth: Option<Scaled>,
     first_height: Option<Scaled>,
     width: Scaled,
+    prevgraf: i32,
     position: Position,
 }
 
@@ -4178,7 +4625,9 @@ impl VerticalFrame {
             VItem::VBox(inner) => (inner.width, inner.height, inner.depth),
             _ => unreachable!("positioned boxes wrap horizontal or vertical boxes"),
         };
-        if let Some(previous_depth) = self.last_depth {
+        if let Some(previous_depth) = self.last_depth
+            && previous_depth > NO_INTERLINE_DEPTH
+        {
             let baseline_gap = settings.baseline_skip - previous_depth - height;
             let gap = if baseline_gap < params.lineskiplimit {
                 params.lineskip
@@ -4372,7 +4821,9 @@ impl VerticalFrame {
     }
 
     fn append_line(&mut self, line: HBox, settings: &LayoutSettings, params: &LayoutParameters) {
-        if let Some(previous_depth) = self.last_depth {
+        if let Some(previous_depth) = self.last_depth
+            && previous_depth > NO_INTERLINE_DEPTH
+        {
             let baseline_gap = settings.baseline_skip - previous_depth - line.height;
             let gap = if baseline_gap < params.lineskiplimit {
                 params.lineskip
@@ -4392,7 +4843,9 @@ impl VerticalFrame {
     }
 
     fn append_vbox(&mut self, boxed: VBox, settings: &LayoutSettings, params: &LayoutParameters) {
-        if let Some(previous_depth) = self.last_depth {
+        if let Some(previous_depth) = self.last_depth
+            && previous_depth > NO_INTERLINE_DEPTH
+        {
             let baseline_gap = settings.baseline_skip - previous_depth - boxed.height;
             let gap = if baseline_gap < params.lineskiplimit {
                 params.lineskip
@@ -4418,19 +4871,19 @@ impl VerticalFrame {
         settings: &LayoutSettings,
         params: &LayoutParameters,
     ) -> Result<()> {
-        let indent = settings.par_indent;
         let Some(paragraph) = self.builder.finish(
             settings,
             fonts,
             hyphenator,
             OrderedGlue::fixed(Scaled::ZERO),
-            indent,
+            false,
         )?
         else {
             return Ok(());
         };
         let mut workspace = LineBreakWorkspace::default();
         let segment = paragraph.into_segment(fonts, &self.builder.shapes, &mut workspace)?;
+        self.prevgraf = segment.lines.len() as i32;
         for line in segment.lines {
             self.append_line(line, settings, params);
         }
@@ -4499,11 +4952,26 @@ pub struct LayoutAccumulator {
     shipped_pages: Vec<Page>,
     box_registers: [Option<BoxNode>; 256],
     box_register_groups: Vec<Vec<(u8, Option<BoxNode>)>>,
-    pending_stored_box: Option<(u8, BoxNode, bool)>,
+    pending_stored_box: Option<(u8, BoxNode, bool, bool)>,
     pending_motion: Option<(Scaled, Scaled)>,
     pending_leader: Option<LeaderKind>,
     leader_kind: Option<LeaderKind>,
     leader_result: Option<LeaderPattern>,
+    last_badness: i32,
+    last_prevgraf: i32,
+    last_prevdepth: Scaled,
+    paginator: Paginator,
+    linebreak_workspace: LineBreakWorkspace,
+    pending_marks: Vec<Vec<Token>>,
+    previous_botmark: Option<Vec<Token>>,
+    output_marks: Option<OutputMarks>,
+}
+
+#[derive(Clone, Default)]
+struct OutputMarks {
+    top: Option<Vec<Token>>,
+    first: Option<Vec<Token>>,
+    bot: Option<Vec<Token>>,
 }
 
 impl LayoutAccumulator {
@@ -4539,26 +5007,200 @@ impl LayoutAccumulator {
             pending_leader: None,
             leader_kind: None,
             leader_result: None,
+            last_badness: 0,
+            last_prevgraf: 0,
+            last_prevdepth: Scaled::from_sp(-65_536_000),
+            paginator: Paginator::new(LayoutParameters::default()),
+            linebreak_workspace: LineBreakWorkspace::default(),
+            pending_marks: Vec::new(),
+            previous_botmark: None,
+            output_marks: None,
         }
     }
 
-    pub(crate) fn current_font(&self) -> Option<FontSpec> {
-        self.builder.font.clone()
+    pub(crate) fn take_ready_page(&mut self) -> Option<(Page, i32)> {
+        let page = self.paginator.take_ready_page()?;
+        let marks = mem::take(&mut self.pending_marks);
+        let top = self.previous_botmark.clone();
+        let (first, bot) = if marks.is_empty() {
+            (self.previous_botmark.clone(), self.previous_botmark.clone())
+        } else {
+            let first = marks.first().cloned();
+            let bot = marks.last().cloned();
+            self.previous_botmark = bot.clone();
+            (first, bot)
+        };
+        self.output_marks = Some(OutputMarks { top, first, bot });
+        Some(page)
     }
 
-    pub(crate) fn inherit_output_state(
-        &mut self,
-        fonts: FontCatalog,
-        mag: u32,
-        current_font: Option<FontSpec>,
-    ) {
-        self.fonts = fonts;
-        self.mag = mag;
-        self.builder.font = current_font;
+    pub(crate) fn query_tokens(&self, name: &str) -> Option<Vec<Token>> {
+        let marks = self.output_marks.as_ref()?;
+        match name {
+            "topmark" => marks.top.clone(),
+            "firstmark" => marks.first.clone(),
+            "botmark" => marks.bot.clone(),
+            _ => None,
+        }
     }
 
-    pub(crate) fn seed_box_register(&mut self, index: u8, node: BoxNode) {
-        self.box_registers[usize::from(index)] = Some(node);
+    pub(crate) fn flush_final_page(&mut self) -> Result<()> {
+        if let Some(paragraph) = self.builder.finish(
+            &self.settings,
+            &mut self.fonts,
+            &self.hyphenator,
+            OrderedGlue::fixed(Scaled::ZERO),
+            false,
+        )? {
+            self.flows.push(FlowBlock::Paragraph(paragraph));
+        }
+        self.flush_flows_to_paginator()?;
+        self.paginator.flush_remaining();
+        Ok(())
+    }
+
+    fn flush_flows_to_paginator(&mut self) -> Result<()> {
+        self.paginator.params = self.layout_params;
+        let flows = mem::take(&mut self.flows);
+        for flow in flows {
+            self.materialize_flow(flow)?;
+        }
+        Ok(())
+    }
+
+    fn materialize_flow(&mut self, flow: FlowBlock) -> Result<()> {
+        let segment = materialize_flow(
+            flow,
+            &self.fonts,
+            &self.builder.shapes,
+            &mut self.linebreak_workspace,
+        )?;
+        self.feed_segment(segment);
+        Ok(())
+    }
+
+    fn flush_flows_to_paginator_parallel(&mut self) -> Result<()> {
+        self.paginator.params = self.layout_params;
+        let flows = mem::take(&mut self.flows);
+        let segments: Vec<Result<FlowSegment>> = if flows.len() >= PARALLEL_PARAGRAPH_THRESHOLD {
+            flows
+                .into_par_iter()
+                .map_init(LineBreakWorkspace::default, |workspace, flow| {
+                    materialize_flow(flow, &self.fonts, &self.builder.shapes, workspace)
+                })
+                .collect()
+        } else {
+            flows
+                .into_iter()
+                .map(|flow| {
+                    materialize_flow(
+                        flow,
+                        &self.fonts,
+                        &self.builder.shapes,
+                        &mut self.linebreak_workspace,
+                    )
+                })
+                .collect()
+        };
+        for segment in segments {
+            self.feed_segment(segment?);
+        }
+        Ok(())
+    }
+
+    fn feed_segment(&mut self, segment: FlowSegment) {
+        match segment {
+            FlowSegment::Paragraph(segment) => {
+                self.last_prevgraf = segment.lines.len() as i32;
+                self.last_prevdepth = segment.lines.last().map_or(Scaled::ZERO, |line| line.depth);
+                let last_line = segment.lines.len().saturating_sub(1);
+                for (index, line) in segment.lines.into_iter().enumerate() {
+                    self.paginator.push_line(
+                        line,
+                        if index == last_line {
+                            segment.gap_after
+                        } else {
+                            OrderedGlue::fixed(Scaled::ZERO)
+                        },
+                        segment.baseline_skip,
+                        segment.vsize,
+                        segment.hsize,
+                    );
+                }
+            }
+            FlowSegment::Display(display) => self.paginator.push_display(display),
+            FlowSegment::Vertical { material, vsize } => match material {
+                VerticalMaterial::Glue(glue) => self.paginator.push_vertical_glue(glue, vsize),
+                VerticalMaterial::Penalty(value) => {
+                    self.paginator.push_vertical_penalty(value, vsize)
+                }
+                VerticalMaterial::Kern(width) => self.paginator.push_vertical_kern(width, vsize),
+                VerticalMaterial::Rule {
+                    width,
+                    height,
+                    depth,
+                } => self
+                    .paginator
+                    .push_vertical_rule(width, height, depth, vsize),
+            },
+        }
+    }
+
+    pub(crate) fn query_integer(&mut self, name: &str) -> Result<Option<i32>> {
+        match name {
+            "prevgraf" => {
+                if let Some(BoxFrame::Vertical(frame)) = self.frames.last() {
+                    return Ok(Some(frame.prevgraf));
+                }
+                let count = self.materialize_last_paragraph_metrics()?;
+                Ok(Some(count))
+            }
+            "badness" => Ok(Some(self.last_badness)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn query_dimension(&mut self, name: &str) -> Result<Option<Scaled>> {
+        match name {
+            "prevdepth" => {
+                if let Some(BoxFrame::Vertical(frame)) = self.frames.last() {
+                    return Ok(Some(frame.last_depth.unwrap_or(Scaled::ZERO)));
+                }
+                self.materialize_last_paragraph_metrics()?;
+                Ok(Some(self.last_prevdepth))
+            }
+            "pagegoal" | "pagetotal" | "pagedepth" | "pageshrink" | "pagestretch"
+            | "pagefilstretch" | "pagefillstretch" | "pagefilllstretch" => {
+                self.flush_flows_to_paginator()?;
+                Ok(self.paginator.page_dimension(name))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn materialize_last_paragraph_metrics(&mut self) -> Result<i32> {
+        let Some(index) = self
+            .flows
+            .iter()
+            .rposition(|flow| matches!(flow, FlowBlock::Paragraph(_)))
+        else {
+            if let Some(FlowBlock::Prebroken(FlowSegment::Paragraph(segment))) = self.flows.last()
+                && let Some(line) = segment.lines.last()
+            {
+                self.last_prevdepth = line.depth;
+            }
+            return Ok(self.last_prevgraf);
+        };
+        let FlowBlock::Paragraph(job) = self.flows.remove(index) else {
+            unreachable!("selected flow is a paragraph");
+        };
+        let mut workspace = LineBreakWorkspace::default();
+        let segment = job.into_segment(&self.fonts, &self.builder.shapes, &mut workspace)?;
+        self.last_prevgraf = segment.lines.len() as i32;
+        self.last_prevdepth = segment.lines.last().map_or(Scaled::ZERO, |line| line.depth);
+        self.flows
+            .insert(index, FlowBlock::Prebroken(FlowSegment::Paragraph(segment)));
+        Ok(self.last_prevgraf)
     }
 
     fn save_box_register(&mut self, index: u8, global: bool) {
@@ -4625,11 +5267,18 @@ impl LayoutAccumulator {
     }
 
     fn begin_box(&mut self, event: &BoxEvent) -> Result<()> {
-        let (font, position) = {
+        let (font, position, paragraph_glues) = {
             let builder = active_builder(&self.frames, &self.builder);
-            (builder.font.clone(), builder.font_position)
+            (
+                builder.font.clone(),
+                builder.font_position,
+                builder.paragraph_glues.clone(),
+            )
         };
-        let builder = ParagraphBuilder::with_font(font, position);
+        let mut builder = ParagraphBuilder::with_font(font, position);
+        builder.space_skip = paragraph_glues.space_skip;
+        builder.x_space_skip = paragraph_glues.x_space_skip;
+        builder.paragraph_glues = paragraph_glues;
         let shipout = mem::take(&mut self.pending_shipout);
         let frame = if event.kind.is_horizontal() {
             BoxFrame::Horizontal(HorizontalFrame {
@@ -4639,6 +5288,7 @@ impl LayoutAccumulator {
                 shipout,
                 capture: None,
                 register: None,
+                append: false,
                 detached: false,
                 builder,
                 position: event.position,
@@ -4651,6 +5301,7 @@ impl LayoutAccumulator {
                 shipout,
                 capture: None,
                 register: None,
+                append: false,
                 detached: false,
                 builder,
                 items: Vec::new(),
@@ -4658,6 +5309,7 @@ impl LayoutAccumulator {
                 last_depth: None,
                 first_height: None,
                 width: Scaled::ZERO,
+                prevgraf: 0,
                 position: event.position,
             })
         };
@@ -4672,7 +5324,8 @@ impl LayoutAccumulator {
             .ok_or_else(|| Error::at("unexpected end of box", Position::default()))?;
         let settings = self.settings;
         let box_max_depth = self.layout_params.box_max_depth;
-        let (mut node, inline, shipout, capture, register, detached) = match frame {
+        let mut box_badness = 0;
+        let (mut node, inline, shipout, capture, register, append, detached) = match frame {
             BoxFrame::Horizontal(mut frame) => {
                 let boxed = frame.builder.finish_horizontal_box(
                     &settings,
@@ -4680,6 +5333,7 @@ impl LayoutAccumulator {
                     &self.hyphenator,
                     frame.size,
                 )?;
+                box_badness = frame.builder.last_badness;
                 let node =
                     hbox_to_box_node(frame.kind, &boxed, Scaled::ZERO, Scaled::ZERO, boxed.width);
                 (
@@ -4688,6 +5342,7 @@ impl LayoutAccumulator {
                     frame.shipout,
                     frame.capture.take(),
                     frame.register.take(),
+                    frame.append,
                     frame.detached,
                 )
             }
@@ -4703,12 +5358,14 @@ impl LayoutAccumulator {
                 let shipout = frame.shipout;
                 let capture = frame.capture.take();
                 let register = frame.register.take();
+                let append = frame.append;
                 let detached = frame.detached;
                 let boxed = frame.into_vbox(box_max_depth);
                 let node = vbox_to_box_node(&boxed, kind, Scaled::ZERO, Scaled::ZERO, boxed.width);
-                (node, inline, shipout, capture, register, detached)
+                (node, inline, shipout, capture, register, append, detached)
             }
         };
+        self.last_badness = box_badness;
         if let Some(capture) = capture {
             capture.store(node.clone());
         }
@@ -4720,7 +5377,7 @@ impl LayoutAccumulator {
             node.shift += shift;
         }
         if let Some((index, global)) = register {
-            self.pending_stored_box = Some((index, node, global));
+            self.pending_stored_box = Some((index, node, global, append));
             return Ok(());
         }
         if self.pending_leader.take().is_some() {
@@ -4732,13 +5389,12 @@ impl LayoutAccumulator {
         }
         self.append_box_node(node, inline)?;
         if !inline && self.frames.is_empty() {
-            let indent = Scaled::ZERO;
             if let Some(paragraph) = self.builder.finish(
                 &self.settings,
                 &mut self.fonts,
                 &self.hyphenator,
                 OrderedGlue::fixed(Scaled::ZERO),
-                indent,
+                false,
             )? {
                 self.flows.push(FlowBlock::Paragraph(paragraph));
             }
@@ -4803,17 +5459,12 @@ impl LayoutAccumulator {
         }
         if self.builder.has_content() {
             let gap_after = self.par_skip_glue;
-            let indent = if self.after_display {
-                Scaled::ZERO
-            } else {
-                self.settings.par_indent
-            };
             if let Some(paragraph) = self.builder.finish(
                 &self.settings,
                 &mut self.fonts,
                 &self.hyphenator,
                 gap_after,
-                indent,
+                false,
             )? {
                 self.flows.push(FlowBlock::Paragraph(paragraph));
             }
@@ -4823,6 +5474,15 @@ impl LayoutAccumulator {
             material,
             vsize: self.settings.vsize,
         });
+        if matches!(
+            self.flows.last(),
+            Some(FlowBlock::Vertical {
+                material: VerticalMaterial::Penalty(value),
+                ..
+            }) if *value <= FORCED_BREAK_PENALTY
+        ) {
+            self.flush_flows_to_paginator()?;
+        }
         Ok(())
     }
 
@@ -5074,26 +5734,32 @@ impl LayoutAccumulator {
                 let builder = active_builder_mut(&mut self.frames, &mut self.builder);
                 builder.push_space(*factor, &mut self.fonts, &self.settings, &self.hyphenator)?;
             }
+            Event::ItalicCorrection => {
+                let settings = self.settings;
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.push_italic_correction(&mut self.fonts, &settings, &self.hyphenator)?;
+            }
             Event::Hyphenation => {
                 let builder = active_builder_mut(&mut self.frames, &mut self.builder);
                 builder.push_hyphenation(&mut self.fonts, &self.settings, &self.hyphenator)?;
+            }
+            Event::Indent(width) => {
+                let mut node = empty_box_node();
+                node.width = *width;
+                node.advance = *width;
+                self.append_box_node(node, true)?;
             }
             Event::Paragraph => {
                 if matches!(self.frames.last(), Some(BoxFrame::Vertical(_))) {
                     self.finish_current_vertical_paragraph()?;
                 } else {
                     let gap_after = self.par_skip_glue;
-                    let indent = if self.after_display {
-                        Scaled::ZERO
-                    } else {
-                        self.settings.par_indent
-                    };
                     if let Some(paragraph) = self.builder.finish(
                         &self.settings,
                         &mut self.fonts,
                         &self.hyphenator,
                         gap_after,
-                        indent,
+                        false,
                     )? {
                         self.flows.push(FlowBlock::Paragraph(paragraph));
                     }
@@ -5107,17 +5773,12 @@ impl LayoutAccumulator {
                         self.finish_current_vertical_paragraph()?;
                     }
                 } else {
-                    let indent = if self.after_display {
-                        Scaled::ZERO
-                    } else {
-                        self.settings.par_indent
-                    };
                     if let Some(paragraph) = self.builder.finish(
                         &self.settings,
                         &mut self.fonts,
                         &self.hyphenator,
                         OrderedGlue::fixed(Scaled::ZERO),
-                        indent,
+                        false,
                     )? {
                         self.flows.push(FlowBlock::Paragraph(paragraph));
                         self.after_display = false;
@@ -5146,17 +5807,12 @@ impl LayoutAccumulator {
                     }
                     let interrupted = self.builder.has_content();
                     if interrupted {
-                        let indent = if self.after_display {
-                            Scaled::ZERO
-                        } else {
-                            self.settings.par_indent
-                        };
                         if let Some(paragraph) = self.builder.finish(
                             &self.settings,
                             &mut self.fonts,
                             &self.hyphenator,
                             OrderedGlue::fixed(Scaled::ZERO),
-                            indent,
+                            true,
                         )? {
                             self.flows.push(FlowBlock::Paragraph(paragraph));
                         }
@@ -5198,16 +5854,19 @@ impl LayoutAccumulator {
                 capture,
                 register,
                 global,
+                append,
                 detached,
             } => match self.frames.last_mut() {
                 Some(BoxFrame::Horizontal(frame)) => {
                     frame.capture = Some(capture.clone());
                     frame.register = register.map(|index| (index, *global));
+                    frame.append = *append;
                     frame.detached = *detached;
                 }
                 Some(BoxFrame::Vertical(frame)) => {
                     frame.capture = Some(capture.clone());
                     frame.register = register.map(|index| (index, *global));
+                    frame.append = *append;
                     frame.detached = *detached;
                 }
                 None => {
@@ -5306,11 +5965,18 @@ impl LayoutAccumulator {
                     self.append_box_node(node, inline)?;
                 }
             }
+            Event::SetBoxRegister { index, node } => {
+                self.box_registers[usize::from(*index)] = Some((**node).clone());
+            }
+            Event::Mark { tokens, .. } => {
+                self.pending_marks.push(tokens.clone());
+            }
             Event::UseBoxRegister {
                 index,
                 clear,
                 unbox,
                 global,
+                inline,
             } => {
                 let Some(mut node) = self.use_box_register(*index, *clear, *global) else {
                     return Ok(());
@@ -5353,11 +6019,7 @@ impl LayoutAccumulator {
                     if mem::take(&mut self.pending_shipout) {
                         self.ship_box_node(node)?;
                     } else {
-                        let inline = self.frames.last().map_or_else(
-                            || self.builder.has_content(),
-                            |frame| matches!(frame, BoxFrame::Horizontal(_)),
-                        );
-                        self.append_box_node(node, inline)?;
+                        self.append_box_node(node, *inline)?;
                     }
                 }
             }
@@ -5396,7 +6058,7 @@ impl LayoutAccumulator {
                         Position::default(),
                     ));
                 }
-                let (split, remainder) = split_vbox_node(&node, *height)?;
+                let (split, remainder) = split_vbox_node(&node, *height, &self.layout_params)?;
                 top.store(split.clone());
                 self.write_box_register(*target, Some(split), *global);
                 if let Some(remainder) = remainder {
@@ -5510,7 +6172,12 @@ impl LayoutAccumulator {
                         self.box_registers[usize::from(index)] = previous;
                     }
                 }
-                if let Some((index, node, global)) = self.pending_stored_box.take() {
+                if let Some((index, node, global, append)) = self.pending_stored_box.take() {
+                    let node = if append {
+                        append_vbox_node(self.box_registers[usize::from(index)].as_ref(), node)
+                    } else {
+                        node
+                    };
                     self.write_box_register(index, Some(node), global);
                 }
             }
@@ -5522,7 +6189,16 @@ impl LayoutAccumulator {
                 }
             }
             Event::SetParIndent(value) => self.settings.par_indent = *value,
-            Event::SetBaselineSkip(value) => self.settings.baseline_skip = *value,
+            Event::SetBaselineSkip(value) => {
+                self.settings.baseline_skip = *value;
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.baseline_skip = OrderedGlue::fixed(*value);
+            }
+            Event::SetOrderedBaselineSkip(value) => {
+                self.settings.baseline_skip = value.width;
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.baseline_skip = **value;
+            }
             Event::SetParSkip(value) => {
                 self.settings.par_skip = value.width;
                 self.settings.par_skip_stretch = value.stretch;
@@ -5537,11 +6213,58 @@ impl LayoutAccumulator {
                 self.par_skip_glue = **value;
             }
             Event::SetVSize(value) => self.settings.vsize = *value,
-            Event::SetTopSkip(value) => self.layout_params.top_skip = *value,
+            Event::SetTopSkip(value) => {
+                self.layout_params.top_skip = OrderedGlue::fixed(*value);
+            }
+            Event::SetOrderedTopSkip(value) => self.layout_params.top_skip = **value,
+            Event::SetSplitTopSkip(value) => self.layout_params.split_top_skip = **value,
             Event::SetLineSkip(value) => self.layout_params.lineskip = value.width,
+            Event::SetLeftSkip(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.left_skip = **value;
+            }
+            Event::SetRightSkip(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.right_skip = **value;
+            }
+            Event::SetSpaceSkip(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.space_skip = **value;
+                builder.space_skip = **value;
+            }
+            Event::SetXSpaceSkip(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.x_space_skip = **value;
+                builder.x_space_skip = **value;
+            }
+            Event::SetParFillSkip(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.par_fill_skip = **value;
+            }
+            Event::SetHangIndent(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.hang_indent = *value;
+            }
+            Event::SetHangAfter(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.hang_after = *value;
+            }
+            Event::SetParshape(value) => {
+                let builder = active_builder_mut(&mut self.frames, &mut self.builder);
+                builder.paragraph_glues.parshape = (**value).clone();
+            }
             Event::SetLineSkipLimit(value) => self.layout_params.lineskiplimit = *value,
             Event::SetScriptSpace(value) => self.layout_params.script_space = *value,
             Event::SetBoxMaxDepth(value) => self.layout_params.box_max_depth = *value,
+            Event::SetSplitMaxDepth(value) => self.layout_params.split_max_depth = *value,
+            Event::SetPrevdepth(value) => {
+                self.last_prevdepth = *value;
+                if let Some(BoxFrame::Vertical(frame)) = self.frames.last_mut() {
+                    frame.last_depth = Some(*value);
+                } else if self.frames.is_empty() && !self.paginator.items.is_empty() {
+                    self.paginator.last_depth = Some(*value);
+                }
+            }
             Event::SetNullDelimiterSpace(value) => {
                 self.layout_params.null_delimiter_space = *value;
             }
@@ -5633,6 +6356,7 @@ impl LayoutAccumulator {
                     .map_err(|message| Error::at(message, Position::default()))?;
             }
         }
+        self.paginator.params = self.layout_params;
         Ok(())
     }
 
@@ -5645,99 +6369,25 @@ impl LayoutAccumulator {
             };
             return Err(Error::at("box body is still open", position));
         }
-        let final_indent = if self.after_display {
-            Scaled::ZERO
-        } else {
-            self.settings.par_indent
-        };
         if let Some(paragraph) = self.builder.finish(
             &self.settings,
             &mut self.fonts,
             &self.hyphenator,
             OrderedGlue::fixed(Scaled::ZERO),
-            final_indent,
+            false,
         )? {
             self.flows.push(FlowBlock::Paragraph(paragraph));
         }
         let folio_font = self.builder.font.clone();
-        let shapes = mem::take(&mut self.builder.shapes);
-        drop(self.builder);
-        drop(self.hyphenator);
-        let flows = mem::take(&mut self.flows);
-        let mut fonts = self.fonts;
-
-        let segments: Vec<Result<FlowSegment>> = if flows.len() >= PARALLEL_PARAGRAPH_THRESHOLD {
-            flows
-                .into_par_iter()
-                .map_init(LineBreakWorkspace::default, |workspace, flow| match flow {
-                    FlowBlock::Paragraph(paragraph) => paragraph
-                        .into_segment(&fonts, &shapes, workspace)
-                        .map(FlowSegment::Paragraph),
-                    FlowBlock::Display(display) => Ok(FlowSegment::Display(display)),
-                    FlowBlock::Vertical { material, vsize } => {
-                        Ok(FlowSegment::Vertical { material, vsize })
-                    }
-                })
-                .collect()
-        } else {
-            let mut workspace = LineBreakWorkspace::default();
-            flows
-                .into_iter()
-                .map(|flow| match flow {
-                    FlowBlock::Paragraph(paragraph) => paragraph
-                        .into_segment(&fonts, &shapes, &mut workspace)
-                        .map(FlowSegment::Paragraph),
-                    FlowBlock::Display(display) => Ok(FlowSegment::Display(display)),
-                    FlowBlock::Vertical { material, vsize } => {
-                        Ok(FlowSegment::Vertical { material, vsize })
-                    }
-                })
-                .collect()
-        };
-        let segments = segments.into_iter().collect::<Result<Vec<_>>>()?;
-        drop(shapes);
-        let mut paginator = Paginator::new(self.layout_params);
-        for segment in segments {
-            match segment {
-                FlowSegment::Paragraph(segment) => {
-                    let last_line = segment.lines.len() - 1;
-                    let vsize = segment.vsize;
-                    for (index, line) in segment.lines.into_iter().enumerate() {
-                        paginator.push_line(
-                            line,
-                            if index == last_line {
-                                segment.gap_after
-                            } else {
-                                OrderedGlue::fixed(Scaled::ZERO)
-                            },
-                            segment.baseline_skip,
-                            vsize,
-                            segment.hsize,
-                        );
-                    }
-                }
-                FlowSegment::Display(display) => paginator.push_display(display),
-                FlowSegment::Vertical { material, vsize } => match material {
-                    VerticalMaterial::Glue(glue) => paginator.push_vertical_glue(glue, vsize),
-                    VerticalMaterial::Penalty(value) => {
-                        paginator.push_vertical_penalty(value, vsize)
-                    }
-                    VerticalMaterial::Kern(width) => paginator.push_vertical_kern(width, vsize),
-                    VerticalMaterial::Rule {
-                        width,
-                        height,
-                        depth,
-                    } => paginator.push_vertical_rule(width, height, depth, vsize),
-                },
-            }
-        }
+        self.flush_flows_to_paginator_parallel()?;
+        let paginator = mem::replace(&mut self.paginator, Paginator::new(self.layout_params));
         let mut pages = paginator.finish();
         if let Some(spec) = folio_font {
-            add_page_numbers(&mut pages, &mut fonts, &spec)?;
+            add_page_numbers(&mut pages, &mut self.fonts, &spec)?;
         }
         Ok(Document {
             pages,
-            fonts,
+            fonts: self.fonts,
             diagnostics: mem::take(&mut self.diagnostics),
             mag: self.mag,
         })
@@ -5856,7 +6506,7 @@ mod tests {
     fn line_text(document: &Document, boxed: &HBox) -> String {
         let mut text = String::new();
         append_box_text(document, boxed, &mut text);
-        text
+        text.trim_end().to_owned()
     }
 
     fn append_box_text(document: &Document, boxed: &HBox, text: &mut String) {
@@ -5972,7 +6622,7 @@ mod tests {
         line.items
             .iter()
             .find_map(|item| match item {
-                HItem::Box { boxed, .. } => Some(boxed.as_ref()),
+                HItem::Box { boxed, .. } if !boxed.items.is_empty() => Some(boxed.as_ref()),
                 _ => None,
             })
             .expect("expected a boxed math item")
@@ -6134,7 +6784,7 @@ mod tests {
 
         let blank = layout_raw("").unwrap();
         assert!(blank.fonts.is_empty());
-        assert!(blank.pages[0].folio.is_none());
+        assert!(blank.pages.is_empty());
 
         let math_error =
             layout_raw(&format!("{PLAIN_CATCODES}\\font\\teni=cmmi10\\teni $x$")).unwrap_err();
@@ -7390,10 +8040,7 @@ mod tests {
     #[test]
     fn math_accent_applies_tfm_skew_kern_and_respects_skewchar() {
         let offset_of = |document: &Document| -> Scaled {
-            let line = horizontal_boxes(document)[0];
-            let HItem::Box { boxed: accent, .. } = &line.items[0] else {
-                panic!("accent atom box expected");
-            };
+            let accent = first_math_box(document);
             let HItem::Box { x_offset, .. } = &accent.items[0] else {
                 panic!("positioned accent glyph expected");
             };
@@ -7832,7 +8479,9 @@ mod tests {
         let boxes = horizontal_boxes(&document);
         let first = boxes[0];
 
-        assert_eq!(first.items[0], HItem::Kern(Scaled::whole_points(18)));
+        assert!(
+            matches!(&first.items[0], HItem::Box { boxed, .. } if boxed.items.is_empty() && boxed.width == Scaled::whole_points(18))
+        );
         assert!(boxes.len() >= 2);
         for boxed in &boxes[..boxes.len() - 1] {
             assert_eq!(boxed.width, Scaled::whole_points(120));
@@ -7917,7 +8566,9 @@ mod tests {
         .unwrap();
         let boxes = horizontal_boxes(&document);
 
-        assert_eq!(boxes[0].items[0], HItem::Kern(Scaled::whole_points(12)));
+        assert!(
+            matches!(&boxes[0].items[0], HItem::Box { boxed, .. } if boxed.items.is_empty() && boxed.width == Scaled::whole_points(12))
+        );
         assert!(
             boxes
                 .iter()
@@ -7956,7 +8607,9 @@ mod tests {
         let boxes = horizontal_boxes(&document);
         assert_eq!(boxes.len(), 3);
         assert_eq!(line_text(&document, boxes[0]), "Before");
-        assert_eq!(boxes[0].items[0], HItem::Kern(Scaled::whole_points(20)));
+        assert!(
+            matches!(&boxes[0].items[0], HItem::Box { boxed, .. } if boxed.items.is_empty() && boxed.width == Scaled::whole_points(20))
+        );
         assert!(matches!(boxes[2].items[0], HItem::Glyph(_)));
 
         let row = boxes[1];
@@ -8114,7 +8767,9 @@ mod tests {
             line.items
                 .iter()
                 .find_map(|item| match item {
-                    HItem::Box { boxed, .. } => Some(boxed.as_ref().clone()),
+                    HItem::Box { boxed, .. } if !boxed.items.is_empty() => {
+                        Some(boxed.as_ref().clone())
+                    }
                     _ => None,
                 })
                 .expect("scripted atom was boxed")
@@ -8315,7 +8970,7 @@ mod tests {
             .into_iter()
             .flat_map(all_items)
             .filter_map(|item| match item {
-                HItem::Box { advance, .. } => Some(*advance),
+                HItem::Box { boxed, advance, .. } if !boxed.items.is_empty() => Some(*advance),
                 _ => None,
             })
             .collect();

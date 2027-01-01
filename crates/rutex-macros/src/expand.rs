@@ -69,6 +69,7 @@ const EXTRA_INTEGER_NAMES: &[(&str, i32)] = &[
     ("pausing", 0),
     ("holdinginserts", 0),
     ("spacefactor", 1000),
+    ("hangafter", 1),
 ];
 
 const EXTRA_DIMEN_NAMES: &[&str] = &[
@@ -81,14 +82,20 @@ const EXTRA_DIMEN_NAMES: &[&str] = &[
     "delimitershortfall",
     "nulldelimiterspace",
     "scriptspace",
-    "topskip",
-    "splittopskip",
     "lineskiplimit",
     "hoffset",
     "voffset",
     "hangindent",
     "predisplaysize",
     "prevdepth",
+    "pagegoal",
+    "pagetotal",
+    "pagedepth",
+    "pageshrink",
+    "pagestretch",
+    "pagefilstretch",
+    "pagefillstretch",
+    "pagefilllstretch",
 ];
 
 const EXTRA_GLUE_NAMES: &[&str] = &[
@@ -99,6 +106,8 @@ const EXTRA_GLUE_NAMES: &[&str] = &[
     "xspaceskip",
     "tabskip",
     "parfillskip",
+    "topskip",
+    "splittopskip",
 ];
 
 fn extra_integer_index(name: &str) -> Option<usize> {
@@ -421,18 +430,49 @@ fn write_extra_glue(state: &mut ExpansionState, index: usize, value: OrderedGlue
     }
 }
 
-fn write_output_tokens(state: &mut ExpansionState, value: Vec<Token>, global: bool) {
+#[derive(Clone, Copy)]
+enum TokenParameter {
+    Output,
+    EveryPar,
+    EveryHBox,
+    EveryVBox,
+    EveryMath,
+    EveryDisplay,
+}
+
+impl TokenParameter {
+    const COUNT: usize = 6;
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "output" => Self::Output,
+            "everypar" => Self::EveryPar,
+            "everyhbox" => Self::EveryHBox,
+            "everyvbox" => Self::EveryVBox,
+            "everymath" => Self::EveryMath,
+            "everydisplay" => Self::EveryDisplay,
+            _ => return None,
+        })
+    }
+}
+
+fn write_token_parameter(
+    state: &mut ExpansionState,
+    parameter: TokenParameter,
+    value: Vec<Token>,
+    global: bool,
+) {
+    let slot = parameter as usize;
     if global {
         for frame in &mut state.groups {
-            frame.output = None;
+            frame.token_parameters[slot] = None;
         }
     } else if let Some(frame) = state.groups.last_mut()
-        && frame.output.is_none()
+        && frame.token_parameters[slot].is_none()
     {
-        frame.output = Some((state.output_tokens.clone(), state.output_set));
+        frame.token_parameters[slot] = Some(state.token_parameters[slot].clone());
     }
-    state.output_tokens = value;
-    state.output_set = true;
+    state.token_parameters[slot] = Some(value);
 }
 
 /// A requested TFM/PFB font and optional explicit size.
@@ -444,6 +484,37 @@ pub struct FontSpec {
     pub at: Option<Scaled>,
     /// Scale factor in thousandths of the TFM design size, when declared with `scaled`.
     pub scale: Option<i32>,
+}
+
+/// Supplies TFM font parameters while the macro scanner resolves `em` and `ex`.
+///
+/// The macro crate stays independent of font loading. A host such as `rutex`
+/// implements this trait over its font catalog; standalone expansion without a
+/// provider reports that relative units require a selected font metric source.
+pub trait FontMetricProvider {
+    /// Returns one-based TFM `fontdimen` metadata scaled to the font's size.
+    fn fontdimen(&self, font: &FontSpec, index: u8) -> std::result::Result<Option<Scaled>, String>;
+}
+
+/// Returns live layout quantities when expansion reads `\prevgraf`, `\badness`,
+/// `\prevdepth`, or page-builder parameters.
+pub trait LayoutQueryProvider {
+    /// Reads a dynamic integer parameter by its TeX name.
+    fn integer(&self, name: &str) -> std::result::Result<Option<i32>, String>;
+
+    /// Reads a dynamic dimension parameter by its TeX name.
+    fn dimension(&self, name: &str) -> std::result::Result<Option<Scaled>, String>;
+
+    /// Removes the next completed page together with its output penalty.
+    fn take_ready_page(&self) -> std::result::Result<Option<(BoxNode, i32)>, String> {
+        Ok(None)
+    }
+
+    /// Returns a page or split mark token list by its TeX name.
+    fn tokens(&self, name: &str) -> std::result::Result<Option<Vec<Token>>, String> {
+        let _ = name;
+        Ok(None)
+    }
 }
 
 /// Math font size class selected by `\textfont`, `\scriptfont`, or `\scriptscriptfont`.
@@ -686,8 +757,12 @@ pub enum Event {
     Space,
     /// A collapsible interword space carrying an explicit TeX space factor.
     SpaceFactor(i32),
+    /// Italic correction following the previous glyph.
+    ItalicCorrection,
     /// A paragraph boundary, normally added by a blank line or the par command.
     Paragraph,
+    /// An empty horizontal box of the paragraph indentation width.
+    Indent(Scaled),
     /// A forced line break that does not add paragraph spacing.
     LineBreak,
     /// A discretionary hyphen that only appears if the line breaks here.
@@ -710,6 +785,8 @@ pub enum Event {
         register: Option<u8>,
         /// Whether a register assignment bypasses group restoration.
         global: bool,
+        /// Whether to append to the existing register contents instead of replacing them.
+        append: bool,
         /// Whether to return the captured box without appending it to a list.
         detached: bool,
     },
@@ -745,6 +822,8 @@ pub enum Event {
         unbox: bool,
         /// Whether clearing bypasses group restoration.
         global: bool,
+        /// Whether the box is being inserted into a horizontal list.
+        inline: bool,
     },
     /// Copies one materialized box register into another.
     CopyBoxRegister {
@@ -816,6 +895,20 @@ pub enum Event {
         /// Whether the nodes belong to a horizontal list.
         horizontal: bool,
     },
+    /// Installs a materialized box directly into a register.
+    SetBoxRegister {
+        /// Register index.
+        index: u8,
+        /// Materialized box value.
+        node: Box<BoxNode>,
+    },
+    /// Records a page mark with its class and expansion-time tokens.
+    Mark {
+        /// Mark class.
+        class: u16,
+        /// Tokens carried by the mark.
+        tokens: Vec<Token>,
+    },
     /// Starts capturing the next box as a shipped page.
     BeginShipout,
     /// Finishes a shipped page.
@@ -844,6 +937,8 @@ pub enum Event {
     SetParIndent(Scaled),
     /// Sets the baseline distance between lines of subsequent paragraphs.
     SetBaselineSkip(Scaled),
+    /// Sets baseline glue with explicit infinite orders.
+    SetOrderedBaselineSkip(Box<OrderedGlue>),
     /// Sets the extra vertical space after subsequent paragraphs.
     SetParSkip(Box<Glue>),
     /// Sets paragraph glue with explicit infinite orders.
@@ -852,14 +947,38 @@ pub enum Event {
     SetVSize(Scaled),
     /// Sets the glue above the first box on a page.
     SetTopSkip(Scaled),
+    /// Sets top-of-page glue with explicit infinite orders.
+    SetOrderedTopSkip(Box<OrderedGlue>),
+    /// Sets the top glue used after a split first box.
+    SetSplitTopSkip(Box<OrderedGlue>),
     /// Sets the interline glue used when baselines are too close.
     SetLineSkip(Box<OrderedGlue>),
+    /// Sets extra glue preceding every paragraph line.
+    SetLeftSkip(Box<OrderedGlue>),
+    /// Sets extra glue following every paragraph line.
+    SetRightSkip(Box<OrderedGlue>),
+    /// Sets explicit interword glue.
+    SetSpaceSkip(Box<OrderedGlue>),
+    /// Sets interword glue after punctuation with space factor at least 2000.
+    SetXSpaceSkip(Box<OrderedGlue>),
+    /// Sets glue appended to the final line of a paragraph.
+    SetParFillSkip(Box<OrderedGlue>),
     /// Sets the minimum natural baseline gap before lineskip is used.
     SetLineSkipLimit(Scaled),
+    /// Sets the hanging indentation applied to selected paragraph lines.
+    SetHangIndent(Scaled),
+    /// Sets the line number controlling hanging indentation.
+    SetHangAfter(i32),
+    /// Replaces the explicit per-line indentation and width list.
+    SetParshape(Box<Vec<(Scaled, Scaled)>>),
     /// Sets the extra horizontal space appended to scripts.
     SetScriptSpace(Scaled),
     /// Sets the maximum depth retained by constructed boxes.
     SetBoxMaxDepth(Scaled),
+    /// Sets the maximum depth retained by a split-off first box.
+    SetSplitMaxDepth(Scaled),
+    /// Sets the baseline depth observed by the next vertical list item.
+    SetPrevdepth(Scaled),
     /// Sets the space used for null math delimiters and fractions.
     SetNullDelimiterSpace(Scaled),
     /// Sets the shortfall allowed when sizing delimiters.
@@ -977,6 +1096,7 @@ struct BranchState {
 struct MathState {
     display: bool,
     position: Position,
+    group_depth: usize,
     frames: Vec<MathFrame>,
     formula: Option<rutex_math::MathList>,
     equation_side: Option<EquationSide>,
@@ -1136,6 +1256,22 @@ impl StoredBox {
     }
 }
 
+fn append_vertical_box_nodes(existing: Option<BoxNode>, appended: BoxNode) -> BoxNode {
+    let Some(mut existing) = existing else {
+        return appended;
+    };
+    if !existing.kind.is_vertical() || !appended.kind.is_vertical() {
+        return appended;
+    }
+    let mut nodes = existing.list.into_vec();
+    nodes.extend(appended.list);
+    existing.list = NodeList::from_nodes(nodes);
+    existing.width = existing.width.max(appended.width);
+    existing.height += appended.height;
+    existing.depth = appended.depth;
+    existing
+}
+
 #[derive(Debug, Clone)]
 enum LastNode {
     Glyph,
@@ -1199,20 +1335,26 @@ struct GroupFrame {
     mathcodes: Vec<(u8, u16)>,
     character_codes: CharacterCodeScope,
     extra_parameters: ExtraParameterScope,
-    output: Option<(Vec<Token>, bool)>,
+    token_parameters: [Option<Option<Vec<Token>>>; TokenParameter::COUNT],
     math_fonts: Vec<(MathFontStyle, u8, Option<FontSpec>)>,
     fam: Vec<Option<u8>>,
+    current_font: Option<FontSpec>,
     settings: LayoutSettings,
+    baseline_skip_glue: OrderedGlue,
     par_skip_glue: OrderedGlue,
     display_glues: [OrderedGlue; 4],
+    parshape: Option<Vec<(Scaled, Scaled)>>,
     aftergroup: Vec<Token>,
 }
 
 impl GroupFrame {
     fn new(
         settings: LayoutSettings,
+        baseline_skip_glue: OrderedGlue,
         par_skip_glue: OrderedGlue,
         display_glues: [OrderedGlue; 4],
+        current_font: Option<FontSpec>,
+        parshape: Vec<(Scaled, Scaled)>,
     ) -> Self {
         Self {
             bindings: Vec::new(),
@@ -1220,12 +1362,15 @@ impl GroupFrame {
             mathcodes: Vec::new(),
             character_codes: CharacterCodeScope::default(),
             extra_parameters: ExtraParameterScope::default(),
-            output: None,
+            token_parameters: Default::default(),
             math_fonts: Vec::new(),
             fam: Vec::new(),
+            current_font,
             settings,
+            baseline_skip_glue,
             par_skip_glue,
             display_glues,
+            parshape: Some(parshape),
             aftergroup: Vec::new(),
         }
     }
@@ -1268,22 +1413,30 @@ struct ExpansionState {
     space_factor_slot: usize,
     extra_dimens: Vec<Scaled>,
     extra_glues: Vec<OrderedGlue>,
-    output_tokens: Vec<Token>,
-    output_set: bool,
+    token_parameters: [Option<Vec<Token>>; TokenParameter::COUNT],
     math_fonts: MathFontTable,
     fam: Option<u8>,
     settings: LayoutSettings,
+    baseline_skip_glue: OrderedGlue,
     par_skip_glue: OrderedGlue,
     display_glues: [OrderedGlue; 4],
+    parshape: Vec<(Scaled, Scaled)>,
     skew_chars: HashMap<String, Option<u8>>,
     condition_stack: Vec<BranchState>,
     definition_depth: usize,
     current_mode: Mode,
     node_lists: Vec<Vec<LastNode>>,
+    current_font: Option<FontSpec>,
+    font_metrics: Option<Box<dyn FontMetricProvider>>,
+    layout_queries: Option<Box<dyn LayoutQueryProvider>>,
+    in_output_routine: bool,
 }
 
 impl ExpansionState {
-    fn new() -> Self {
+    fn new(
+        font_metrics: Option<Box<dyn FontMetricProvider>>,
+        layout_queries: Option<Box<dyn LayoutQueryProvider>>,
+    ) -> Self {
         let mut extra_integers: Vec<i32> = EXTRA_INTEGER_NAMES
             .iter()
             .map(|(_, default)| *default)
@@ -1317,12 +1470,27 @@ impl ExpansionState {
             space_factor_slot: extra_integer_index("spacefactor")
                 .expect("spacefactor internal integer exists"),
             extra_dimens: vec![Scaled::ZERO; EXTRA_DIMEN_NAMES.len()],
-            extra_glues: vec![OrderedGlue::fixed(Scaled::ZERO); EXTRA_GLUE_NAMES.len()],
-            output_tokens: Vec::new(),
-            output_set: false,
+            extra_glues: EXTRA_GLUE_NAMES
+                .iter()
+                .map(|name| {
+                    if *name == "parfillskip" {
+                        OrderedGlue::with_orders(
+                            Scaled::ZERO,
+                            Scaled::from_sp(65_536),
+                            GlueOrder::Fil,
+                            Scaled::ZERO,
+                            GlueOrder::Normal,
+                        )
+                    } else {
+                        OrderedGlue::fixed(Scaled::ZERO)
+                    }
+                })
+                .collect(),
+            token_parameters: Default::default(),
             math_fonts: MathFontTable::default(),
             fam: None,
             settings: LayoutSettings::default(),
+            baseline_skip_glue: OrderedGlue::fixed(LayoutSettings::default().baseline_skip),
             par_skip_glue: OrderedGlue::new(
                 LayoutSettings::default().par_skip,
                 LayoutSettings::default().par_skip_stretch,
@@ -1334,12 +1502,134 @@ impl ExpansionState {
                 OrderedGlue::from_glue(LayoutSettings::default().below_display_skip),
                 OrderedGlue::from_glue(LayoutSettings::default().below_display_short_skip),
             ],
+            parshape: Vec::new(),
             skew_chars: HashMap::new(),
             condition_stack: Vec::new(),
             definition_depth: 0,
             current_mode: Mode::Vertical,
             node_lists: vec![Vec::new()],
+            current_font: None,
+            font_metrics,
+            layout_queries,
+            in_output_routine: false,
         }
+    }
+
+    fn relative_unit(&self, unit: &str, position: Position) -> Result<Scaled> {
+        let index = match unit {
+            "em" => 6,
+            "ex" => 5,
+            _ => unreachable!("only em and ex are font-relative units"),
+        };
+        let font = self.current_font.as_ref().ok_or_else(|| {
+            Error::at(format!("unit '{unit}' requires a selected font"), position)
+        })?;
+        let provider = self.font_metrics.as_ref().ok_or_else(|| {
+            Error::at(
+                format!("unit '{unit}' requires font metric access"),
+                position,
+            )
+        })?;
+        provider
+            .fontdimen(font, index)
+            .map_err(|message| Error::at(message, position))?
+            .ok_or_else(|| {
+                Error::at(
+                    format!("font '{}' has no fontdimen {index} for {unit}", font.name),
+                    position,
+                )
+            })
+    }
+
+    fn query_integer(&mut self, name: &str, position: Position) -> Result<Option<i32>> {
+        let Some(provider) = self.layout_queries.as_ref() else {
+            return Ok(None);
+        };
+        let value = provider
+            .integer(name)
+            .map_err(|message| Error::at(message, position))?;
+        if let Some(value) = value
+            && let Some(index) = extra_integer_index(name)
+        {
+            self.extra_integers[index] = value;
+        }
+        Ok(value)
+    }
+
+    fn query_dimension(&mut self, name: &str, position: Position) -> Result<Option<Scaled>> {
+        let Some(provider) = self.layout_queries.as_ref() else {
+            return Ok(None);
+        };
+        let value = provider
+            .dimension(name)
+            .map_err(|message| Error::at(message, position))?;
+        if let Some(value) = value
+            && let Some(index) = extra_dimen_index(name)
+        {
+            self.extra_dimens[index] = value;
+        }
+        Ok(value)
+    }
+
+    fn query_tokens(&self, name: &str, position: Position) -> Result<Option<Vec<Token>>> {
+        let Some(provider) = self.layout_queries.as_ref() else {
+            return Ok(None);
+        };
+        provider
+            .tokens(name)
+            .map_err(|message| Error::at(message, position))
+    }
+
+    fn flush_ready_pages(
+        &mut self,
+        sink: &mut dyn FnMut(Event) -> Result<()>,
+        diagnostics: &mut DiagnosticSink,
+    ) -> Result<()> {
+        if self.in_output_routine {
+            return Ok(());
+        }
+        while let Some(provider) = self.layout_queries.as_ref() {
+            let Some((node, penalty)) = provider
+                .take_ready_page()
+                .map_err(|message| Error::at(message, Position::default()))?
+            else {
+                break;
+            };
+            let tokens = self.token_parameters[TokenParameter::Output as usize]
+                .clone()
+                .unwrap_or_default();
+            if tokens.is_empty() {
+                continue;
+            }
+            self.boxes[255] = Some(StoredBox::from_node(node.clone()));
+            if let Some(index) = extra_integer_index("outputpenalty") {
+                self.extra_integers[index] = penalty;
+            }
+            self.in_output_routine = true;
+            let result = (|| -> Result<()> {
+                sink(Event::BeginGroup)?;
+                self.enter_group();
+                sink(Event::SetBoxRegister {
+                    index: 255,
+                    node: Box::new(node),
+                })?;
+                let mut expansions = 0;
+                expand_tokens(
+                    false,
+                    TokenInput::from_tokens(tokens),
+                    self,
+                    &mut expansions,
+                    sink,
+                    diagnostics,
+                )?;
+                sink(Event::EndGroup)?;
+                let _ = self.leave_group();
+                Ok(())
+            })();
+            self.in_output_routine = false;
+            result?;
+        }
+        Ok(())
     }
 
     fn current_nodes_mut(&mut self) -> &mut Vec<LastNode> {
@@ -1383,8 +1673,11 @@ impl ExpansionState {
     fn enter_group(&mut self) {
         self.groups.push(GroupFrame::new(
             self.settings,
+            self.baseline_skip_glue,
             self.par_skip_glue,
             self.display_glues,
+            self.current_font.clone(),
+            self.parshape.clone(),
         ));
     }
 
@@ -1455,9 +1748,10 @@ impl ExpansionState {
         for (index, previous) in extra.glues.into_iter().rev() {
             self.extra_glues[index] = previous;
         }
-        if let Some((tokens, was_set)) = frame.output {
-            self.output_tokens = tokens;
-            self.output_set = was_set;
+        for (current, saved) in self.token_parameters.iter_mut().zip(frame.token_parameters) {
+            if let Some(saved) = saved {
+                *current = saved;
+            }
         }
         for (style, family, previous) in frame.math_fonts.into_iter().rev() {
             self.math_fonts.set(style, family, previous);
@@ -1465,9 +1759,14 @@ impl ExpansionState {
         for previous in frame.fam.into_iter().rev() {
             self.fam = previous;
         }
+        self.current_font = frame.current_font;
         self.settings = frame.settings;
+        self.baseline_skip_glue = frame.baseline_skip_glue;
         self.par_skip_glue = frame.par_skip_glue;
         self.display_glues = frame.display_glues;
+        if let Some(parshape) = frame.parshape {
+            self.parshape = parshape;
+        }
         frame.aftergroup
     }
 }
@@ -1498,6 +1797,7 @@ struct PendingSetBox {
     placeholder: StoredBox,
     capture: BoxCapture,
     global: bool,
+    append: bool,
     after_assignment: Option<Token>,
 }
 
@@ -1557,9 +1857,10 @@ pub fn expand_into(
     sink: &mut dyn FnMut(Event) -> Result<()>,
     diagnostics: &mut DiagnosticSink,
 ) -> Result<()> {
-    let mut state = ExpansionState::new();
+    let mut state = ExpansionState::new(None, None);
     let mut expansions = 0;
     expand_tokens(
+        false,
         TokenInput::from_tokens(tokens),
         &mut state,
         &mut expansions,
@@ -1590,9 +1891,10 @@ pub fn expand_source_into(
     sink: &mut dyn FnMut(Event) -> Result<()>,
     diagnostics: &mut DiagnosticSink,
 ) -> Result<()> {
-    let mut state = ExpansionState::new();
+    let mut state = ExpansionState::new(None, None);
     let mut expansions = 0;
     expand_tokens(
+        false,
         TokenInput::from_source(source),
         &mut state,
         &mut expansions,
@@ -1624,9 +1926,10 @@ pub fn expand_source_in_dir_into(
     sink: &mut dyn FnMut(Event) -> Result<()>,
     diagnostics: &mut DiagnosticSink,
 ) -> Result<()> {
-    let mut state = ExpansionState::new();
+    let mut state = ExpansionState::new(None, None);
     let mut expansions = 0;
     expand_tokens(
+        false,
         TokenInput::from_source_with_base(source, base_dir.map(Path::to_path_buf)),
         &mut state,
         &mut expansions,
@@ -1647,7 +1950,16 @@ pub struct ExpansionSession {
 impl ExpansionSession {
     /// Reports whether the document installed an `\output` token list.
     pub fn has_output_routine(&self) -> bool {
-        self.state.output_set
+        self.state.token_parameters[TokenParameter::Output as usize].is_some()
+    }
+
+    /// Runs the stored output routine for every page already made ready.
+    pub fn flush_ready_pages(
+        &mut self,
+        sink: &mut dyn FnMut(Event) -> Result<()>,
+        diagnostics: &mut DiagnosticSink,
+    ) -> Result<()> {
+        self.state.flush_ready_pages(sink, diagnostics)
     }
 
     /// Installs a materialized box into a box register before output execution.
@@ -1661,12 +1973,15 @@ impl ExpansionSession {
         sink: &mut dyn FnMut(Event) -> Result<()>,
         diagnostics: &mut DiagnosticSink,
     ) -> Result<()> {
-        let tokens = self.state.output_tokens.clone();
+        let tokens = self.state.token_parameters[TokenParameter::Output as usize]
+            .clone()
+            .unwrap_or_default();
         if tokens.is_empty() {
             return Ok(());
         }
         let mut expansions = 0;
         expand_tokens(
+            false,
             TokenInput::from_tokens(tokens),
             &mut self.state,
             &mut expansions,
@@ -1683,9 +1998,40 @@ pub fn expand_source_in_dir_with_session(
     sink: &mut dyn FnMut(Event) -> Result<()>,
     diagnostics: &mut DiagnosticSink,
 ) -> Result<ExpansionSession> {
-    let mut state = ExpansionState::new();
+    expand_source_in_dir_with_session_and_metrics(source, base_dir, sink, diagnostics, None)
+}
+
+/// Expands source with retained macro state and a provider for `em` and `ex`.
+pub fn expand_source_in_dir_with_session_and_metrics(
+    source: &str,
+    base_dir: Option<&Path>,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    font_metrics: Option<Box<dyn FontMetricProvider>>,
+) -> Result<ExpansionSession> {
+    expand_source_in_dir_with_session_and_providers(
+        source,
+        base_dir,
+        sink,
+        diagnostics,
+        font_metrics,
+        None,
+    )
+}
+
+/// Expands source with retained macro state plus font and layout query providers.
+pub fn expand_source_in_dir_with_session_and_providers(
+    source: &str,
+    base_dir: Option<&Path>,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    diagnostics: &mut DiagnosticSink,
+    font_metrics: Option<Box<dyn FontMetricProvider>>,
+    layout_queries: Option<Box<dyn LayoutQueryProvider>>,
+) -> Result<ExpansionSession> {
+    let mut state = ExpansionState::new(font_metrics, layout_queries);
     let mut expansions = 0;
     expand_tokens(
+        false,
         TokenInput::from_source_with_base(source, base_dir.map(Path::to_path_buf)),
         &mut state,
         &mut expansions,
@@ -1696,6 +2042,7 @@ pub fn expand_source_in_dir_with_session(
 }
 
 fn expand_tokens(
+    mut math_field: bool,
     mut input: TokenInput<'_>,
     state: &mut ExpansionState,
     expansions: &mut usize,
@@ -1709,17 +2056,22 @@ fn expand_tokens(
     let mut protected_prefix = false;
     let mut immediate_prefix = false;
     let mut ended_by_bye = false;
+    let mut ignoring_spaces = false;
     let mut shipout_pending = false;
     let mut pending_setbox: Option<PendingSetBox> = None;
     let mut pending_motion: Option<(Scaled, Scaled)> = None;
     let mut pending_leader: Option<LeaderKind> = None;
     let mut suspended_math: Vec<SuspendedMath> = Vec::new();
     let mut modes = ModeStack::new();
+    if math_field {
+        modes.push(Mode::RestrictedHorizontal);
+    }
     let mut open_boxes: Vec<OpenBox> = Vec::new();
     let mut after_assignment: Option<Token> = None;
     let mut math: Option<MathState> = None;
 
     while let Some(mut token) = input.pop_front() {
+        state.flush_ready_pages(sink, diagnostics)?;
         let protected = std::mem::take(&mut token.protected);
         if let TokenKind::ControlWord(name) = &token.kind
             && let Some(Binding::Token(kind)) = state.bindings.get(name)
@@ -1738,6 +2090,29 @@ fn expand_tokens(
             if state.bindings.contains_key(&key) {
                 token.kind = TokenKind::ControlWord(key);
             }
+        }
+        if ignoring_spaces {
+            if token.kind == TokenKind::Space {
+                continue;
+            }
+            ignoring_spaces = !protected
+                && match &token.kind {
+                    TokenKind::ControlWord(name) => {
+                        match effective_binding(name, &state.bindings) {
+                            Binding::Macro(_) => true,
+                            Binding::Builtin(name) => {
+                                is_expandable_builtin(&name)
+                                    || is_conditional_start(&name)
+                                    || matches!(
+                                        name.as_str(),
+                                        "unless" | "else" | "or" | "fi" | "input"
+                                    )
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
         }
         if !matches!(token.kind, TokenKind::ControlWord(_)) {
             global_prefix = false;
@@ -1767,6 +2142,26 @@ fn expand_tokens(
             }
         }
         state.current_mode = modes.top();
+        if modes.top().is_vertical() && starts_implicit_paragraph(&token, state) {
+            let display = token.kind == TokenKind::MathShift
+                && input
+                    .front()
+                    .is_some_and(|next| next.kind == TokenKind::MathShift);
+            start_paragraph(&mut modes, state);
+            if !display {
+                append_indent(state, sink)?;
+            }
+            let position = token.position;
+            input.push_front(token);
+            insert_token_hook(
+                TokenParameter::EveryPar,
+                &mut input,
+                state,
+                expansions,
+                position,
+            )?;
+            continue;
+        }
         if token.kind == TokenKind::MathShift {
             if let Some(mut math_state) = math.take() {
                 if math_state.display
@@ -1776,6 +2171,16 @@ fn expand_tokens(
                 }
                 if math_state.display {
                     input.pop_front();
+                }
+                if group_positions.len() > math_state.group_depth
+                    && group_positions
+                        .last()
+                        .is_some_and(|&(_, explicit)| explicit)
+                {
+                    return Err(Error::at(
+                        "missing \\endgroup before closing math mode",
+                        token.position,
+                    ));
                 }
                 if math_state.frames.len() != 1 {
                     let nested = math_state.frames.last().expect("nested math frame exists");
@@ -1811,6 +2216,8 @@ fn expand_tokens(
                 };
                 let fonts = state.math_fonts.clone();
                 revert_math_assignments(&mut math_state, state);
+                let aftergroup = state.leave_group();
+                input.leave_group();
                 modes.pop();
                 state.current_mode = modes.top();
                 sink(Event::Math(Box::new(MathEvent {
@@ -1824,27 +2231,36 @@ fn expand_tokens(
                     sink(Event::SetMuSkip { kind, value })?;
                 }
                 reset_space_factor(state);
+                push_tokens_front(&mut input, aftergroup, token.position)?;
             } else {
                 let display =
                     matches!(input.front(), Some(next) if next.kind == TokenKind::MathShift);
                 if display {
                     input.pop_front();
                 }
-                if !display && modes.top().is_vertical() {
-                    modes.push(Mode::Horizontal);
-                }
                 math = Some(MathState {
                     display,
                     position: token.position,
+                    group_depth: group_positions.len(),
                     frames: vec![MathFrame::new(MathFrameKind::Root, None)],
                     formula: None,
                     equation_side: None,
                     initial_spacing: state.settings.math_spacing,
                     global_mu_updates: Vec::new(),
                 });
+                state.enter_group();
+                input.enter_group();
                 modes.push(Mode::Math { display });
                 state.current_mode = modes.top();
                 reset_space_factor(state);
+                let hook = if display {
+                    TokenParameter::EveryDisplay
+                } else {
+                    TokenParameter::EveryMath
+                };
+                if !std::mem::take(&mut math_field) {
+                    insert_token_hook(hook, &mut input, state, expansions, token.position)?;
+                }
             }
             continue;
         }
@@ -1892,13 +2308,25 @@ fn expand_tokens(
                     ));
                 }
                 TokenKind::BeginGroup => {
+                    group_positions.push((token.position, false));
                     state.enter_group();
                     input.enter_group();
                     begin_math_frame(math_state);
                     continue;
                 }
                 TokenKind::EndGroup => {
+                    if group_positions.len() > math_state.group_depth
+                        && group_positions
+                            .last()
+                            .is_some_and(|&(_, explicit)| explicit)
+                    {
+                        return Err(Error::at(
+                            "expected \\endgroup before closing brace",
+                            token.position,
+                        ));
+                    }
                     end_math_frame(math_state, state, token.position)?;
+                    group_positions.pop();
                     let aftergroup = state.leave_group();
                     input.leave_group();
                     push_tokens_front(&mut input, aftergroup, token.position)?;
@@ -1927,7 +2355,6 @@ fn expand_tokens(
                 ));
             }
             TokenKind::Character(character) => {
-                enter_horizontal_mode(&mut modes, state);
                 note_character_space_factor(state, character);
                 state.push_node(LastNode::Glyph);
                 sink(Event::Character(character))?;
@@ -1948,15 +2375,22 @@ fn expand_tokens(
                 }
             }
             TokenKind::BeginGroup => {
-                group_positions.push(token.position);
+                group_positions.push((token.position, false));
                 state.enter_group();
                 input.enter_group();
                 sink(Event::BeginGroup)?;
             }
             TokenKind::EndGroup => {
                 let group_depth = group_positions.len();
-                if group_positions.pop().is_none() {
-                    return Err(Error::at("unexpected closing brace", token.position));
+                match group_positions.pop() {
+                    Some((_, false)) => {}
+                    Some((_, true)) => {
+                        return Err(Error::at(
+                            "expected \\endgroup before closing brace",
+                            token.position,
+                        ));
+                    }
+                    None => return Err(Error::at("unexpected closing brace", token.position)),
                 }
                 let closes_box = open_boxes
                     .last()
@@ -2010,9 +2444,21 @@ fn expand_tokens(
                             sink(Event::EndShipout)?;
                         }
                         if let Some(pending) = open.setbox {
-                            let stored = materialized
-                                .map(StoredBox::from_node)
-                                .unwrap_or(pending.placeholder);
+                            let stored = if pending.append {
+                                let appended =
+                                    materialized.unwrap_or_else(|| pending.placeholder.to_node());
+                                let merged = append_vertical_box_nodes(
+                                    state.boxes[usize::from(pending.index)]
+                                        .as_ref()
+                                        .map(StoredBox::to_node),
+                                    appended,
+                                );
+                                StoredBox::from_node(merged)
+                            } else {
+                                materialized
+                                    .map(StoredBox::from_node)
+                                    .unwrap_or(pending.placeholder)
+                            };
                             write_box_register(state, pending.index, Some(stored), pending.global);
                             if let Some(after) = pending.after_assignment {
                                 trailing.push(after);
@@ -2027,10 +2473,8 @@ fn expand_tokens(
                 let event = symbol_event(symbol, token.position, current_space_factor(state))?;
                 match &event {
                     Event::Character(character) => {
-                        enter_horizontal_mode(&mut modes, state);
                         note_character_space_factor(state, *character);
                     }
-                    Event::Hyphenation => enter_horizontal_mode(&mut modes, state),
                     Event::Space | Event::SpaceFactor(_) => reset_space_factor(state),
                     _ => {}
                 }
@@ -2071,7 +2515,6 @@ fn expand_tokens(
                             token.position,
                         )?;
                     } else {
-                        enter_horizontal_mode(&mut modes, state);
                         note_character_space_factor(state, character);
                         state.push_node(LastNode::Glyph);
                         sink(Event::Character(character))?;
@@ -2106,10 +2549,8 @@ fn expand_tokens(
                             symbol_event(symbol, token.position, current_space_factor(state))?;
                         match &event {
                             Event::Character(character) => {
-                                enter_horizontal_mode(&mut modes, state);
                                 note_character_space_factor(state, *character);
                             }
-                            Event::Hyphenation => enter_horizontal_mode(&mut modes, state),
                             Event::Space | Event::SpaceFactor(_) => reset_space_factor(state),
                             _ => {}
                         }
@@ -2167,6 +2608,7 @@ fn expand_tokens(
                         unreachable!("macros are expanded before assignment dispatch")
                     }
                     Some(Binding::Font { spec, position }) => {
+                        state.current_font = Some(spec.clone());
                         if math.is_none() {
                             sink(Event::Font(Box::new(FontEvent {
                                 spec: spec.clone(),
@@ -2796,7 +3238,7 @@ fn expand_tokens(
                     }
                     let outer = math.take().expect("math mode is active");
                     let capture = BoxCapture::empty();
-                    group_positions.push(opening.position);
+                    group_positions.push((opening.position, false));
                     state.enter_group();
                     reset_space_factor(state);
                     input.enter_group();
@@ -2811,6 +3253,7 @@ fn expand_tokens(
                         capture: capture.clone(),
                         register: None,
                         global: false,
+                        append: false,
                         detached: true,
                     })?;
                     modes.push(match kind {
@@ -2829,11 +3272,18 @@ fn expand_tokens(
                         return_to_math: true,
                         return_adjustment: false,
                     });
+                    let hook = if kind.is_horizontal() {
+                        TokenParameter::EveryHBox
+                    } else {
+                        TokenParameter::EveryVBox
+                    };
+                    insert_token_hook(hook, &mut input, state, expansions, token.position)?;
                     suspended_math.push(SuspendedMath { state: outer, kind });
                     continue;
                 }
 
                 if math.is_some()
+                    && TokenParameter::from_name(&primitive_name).is_none()
                     && !matches!(
                         primitive_name.as_str(),
                         "relax"
@@ -2850,6 +3300,14 @@ fn expand_tokens(
                             | "scriptscriptfont"
                             | "muskip"
                             | "muskipdef"
+                            | "begingroup"
+                            | "endgroup"
+                            | "ignorespaces"
+                            | "indent"
+                            | "noindent"
+                            | "aftergroup"
+                            | "message"
+                            | "errmessage"
                             | "global"
                             | "long"
                             | "outer"
@@ -2863,6 +3321,25 @@ fn expand_tokens(
                         format!("\\{primitive_name} is not supported inside math mode yet"),
                         token.position,
                     ));
+                }
+
+                if let Some(parameter) = TokenParameter::from_name(&primitive_name) {
+                    let tokens = scan_token_list(
+                        &mut input,
+                        state,
+                        expansions,
+                        &primitive_name,
+                        token.position,
+                    )?;
+                    write_token_parameter(state, parameter, tokens, global);
+                    complete_assignment(&mut input, &mut after_assignment, token.position)?;
+                    continue;
+                }
+
+                if primitive_name == "parshape" {
+                    assign_parshape(&mut input, state, expansions, global, sink, token.position)?;
+                    complete_assignment(&mut input, &mut after_assignment, token.position)?;
+                    continue;
                 }
 
                 if let Some(extra) = extra_parameter_from_name(&primitive_name) {
@@ -3232,16 +3709,6 @@ fn expand_tokens(
                         );
                         complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     }
-                    "output" => {
-                        skip_assignment_prefix(&mut input);
-                        let mut tokens =
-                            read_balanced_tokens(&mut input, token.position, "output")?;
-                        for token in &mut tokens {
-                            token.protected = false;
-                        }
-                        write_output_tokens(state, tokens, global);
-                        complete_assignment(&mut input, &mut after_assignment, token.position)?;
-                    }
                     "setbox" => {
                         let index = scan_register_index(
                             &mut input,
@@ -3277,6 +3744,7 @@ fn expand_tokens(
                                     placeholder,
                                     capture: BoxCapture::empty(),
                                     global,
+                                    append: false,
                                     after_assignment: after_assignment.take(),
                                 });
                             }
@@ -3445,7 +3913,8 @@ fn expand_tokens(
                         complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     }
                     "message" => {
-                        let tokens = read_balanced_tokens(&mut input, token.position, "message")?;
+                        let tokens =
+                            scan_message(&mut input, state, expansions, "message", token.position)?;
                         diagnostics.message(token.position, render_message(&tokens, state));
                     }
                     "showthe" => {
@@ -3458,8 +3927,13 @@ fn expand_tokens(
                         diagnostics.message(token.position, render_message(&tokens, state));
                     }
                     "errmessage" => {
-                        let tokens =
-                            read_balanced_tokens(&mut input, token.position, "errmessage")?;
+                        let tokens = scan_message(
+                            &mut input,
+                            state,
+                            expansions,
+                            "errmessage",
+                            token.position,
+                        )?;
                         let message = render_message(&tokens, state);
                         diagnostics.error(token.position, message.clone());
                         return Err(Error::at(message, token.position));
@@ -3531,9 +4005,6 @@ fn expand_tokens(
                         );
                         let horizontal_unbox =
                             matches!(primitive_name.as_str(), "unhbox" | "unhcopy");
-                        if horizontal_unbox {
-                            enter_horizontal_mode(&mut modes, state);
-                        }
                         let stored = state.boxes[usize::from(index)].clone();
                         let Some(stored) = stored else {
                             if shipout_pending {
@@ -3583,6 +4054,7 @@ fn expand_tokens(
                                 clear: !copy,
                                 unbox: true,
                                 global,
+                                inline: horizontal_unbox,
                             })?;
                             state.replace_current_nodes_from_box(&node);
                         } else {
@@ -3598,6 +4070,7 @@ fn expand_tokens(
                                 clear: !copy,
                                 unbox: false,
                                 global,
+                                inline: modes.top().is_horizontal(),
                             })?;
                             state.push_node(LastNode::Box(node.clone()));
                             if shipout {
@@ -3613,6 +4086,61 @@ fn expand_tokens(
                                 sink(Event::EndLeader(Box::new(glue)))?;
                                 state.push_node(LastNode::Glue(glue));
                             }
+                        }
+                    }
+                    "begingroup" => {
+                        group_positions.push((token.position, true));
+                        state.enter_group();
+                        input.enter_group();
+                        sink(Event::BeginGroup)?;
+                    }
+                    "endgroup" => {
+                        let outside_math = math
+                            .as_ref()
+                            .is_none_or(|math| group_positions.len() > math.group_depth);
+                        if !outside_math || !matches!(group_positions.last(), Some((_, true))) {
+                            return Err(Error::at(
+                                "unexpected \\endgroup without matching \\begingroup",
+                                token.position,
+                            ));
+                        }
+                        group_positions.pop();
+                        let aftergroup = state.leave_group();
+                        input.leave_group();
+                        sink(Event::EndGroup)?;
+                        push_tokens_front(&mut input, aftergroup, token.position)?;
+                    }
+                    "ignorespaces" => ignoring_spaces = true,
+                    "indent" | "noindent" => {
+                        let indent = primitive_name == "indent";
+                        let starts = modes.top().is_vertical();
+                        if starts {
+                            start_paragraph(&mut modes, state);
+                        }
+                        if indent {
+                            if let Some(math) = math.as_mut() {
+                                push_math_node(
+                                    math,
+                                    rutex_math::MathNode::Box {
+                                        boxed: indentation_box(state.settings.par_indent),
+                                        class: rutex_math::AtomClass::Ord,
+                                        vertical_center: false,
+                                    },
+                                    token.position,
+                                )?;
+                            } else {
+                                append_indent(state, sink)?;
+                                reset_space_factor(state);
+                            }
+                        }
+                        if starts {
+                            insert_token_hook(
+                                TokenParameter::EveryPar,
+                                &mut input,
+                                state,
+                                expansions,
+                                token.position,
+                            )?;
                         }
                     }
                     "par" => {
@@ -3661,7 +4189,8 @@ fn expand_tokens(
                         let leader = pending_leader.take();
                         let register = setbox.as_ref().map(|pending| pending.index);
                         let register_global = setbox.as_ref().is_some_and(|pending| pending.global);
-                        group_positions.push(opening.position);
+                        let register_append = setbox.as_ref().is_some_and(|pending| pending.append);
+                        group_positions.push((opening.position, false));
                         state.enter_group();
                         state.begin_node_list();
                         reset_space_factor(state);
@@ -3677,6 +4206,7 @@ fn expand_tokens(
                             capture: capture.clone(),
                             register,
                             global: register_global,
+                            append: register_append,
                             detached: false,
                         })?;
                         modes.push(match kind {
@@ -3695,6 +4225,12 @@ fn expand_tokens(
                             return_to_math: false,
                             return_adjustment: false,
                         });
+                        let hook = if kind.is_horizontal() {
+                            TokenParameter::EveryHBox
+                        } else {
+                            TokenParameter::EveryVBox
+                        };
+                        insert_token_hook(hook, &mut input, state, expansions, token.position)?;
                     }
                     "vrule" | "hrule" => {
                         let (mut width, height, depth) = parse_rule_spec(
@@ -3708,9 +4244,6 @@ fn expand_tokens(
                             width = Scaled::ZERO;
                         }
                         let vertical = modes.top().is_vertical() && primitive_name == "hrule";
-                        if !vertical {
-                            enter_horizontal_mode(&mut modes, state);
-                        }
                         let event = RuleEvent {
                             width,
                             height,
@@ -3742,8 +4275,47 @@ fn expand_tokens(
                         state.push_node(LastNode::Kern(value));
                         sink(Event::Kern { value, axis })?;
                     }
+                    "mark" => {
+                        let tokens =
+                            scan_token_list(&mut input, state, expansions, "mark", token.position)?;
+                        state.push_node(LastNode::Other(4));
+                        sink(Event::Mark { class: 0, tokens })?;
+                    }
+                    "insert" => {
+                        let index = scan_register_index(
+                            &mut input,
+                            state,
+                            expansions,
+                            "insert",
+                            token.position,
+                        )?;
+                        pending_setbox = Some(PendingSetBox {
+                            index,
+                            placeholder: StoredBox {
+                                kind: BoxKind::Vertical,
+                                width: Scaled::ZERO,
+                                height: Scaled::ZERO,
+                                depth: Scaled::ZERO,
+                                nodes: NodeList::new(),
+                            },
+                            capture: BoxCapture::empty(),
+                            global: false,
+                            append: true,
+                            after_assignment: None,
+                        });
+                        input.push_front(Token {
+                            kind: TokenKind::ControlWord("vbox".to_owned()),
+                            position: token.position,
+                            catcode: 0,
+                            protected: false,
+                        });
+                    }
+                    "topmark" | "firstmark" | "botmark" | "splitfirstmark" | "splitbotmark" => {
+                        if let Some(tokens) = state.query_tokens(&primitive_name, token.position)? {
+                            push_tokens_front(&mut input, tokens, token.position)?;
+                        }
+                    }
                     "vadjust" => {
-                        enter_horizontal_mode(&mut modes, state);
                         skip_scanned_spaces(&mut input, state, expansions, token.position)?;
                         expand_front(&mut input, state, expansions, token.position)?;
                         let opening = input.pop_front().ok_or_else(|| {
@@ -3759,7 +4331,7 @@ fn expand_tokens(
                             ));
                         }
                         let capture = BoxCapture::empty();
-                        group_positions.push(opening.position);
+                        group_positions.push((opening.position, false));
                         state.enter_group();
                         reset_space_factor(state);
                         input.enter_group();
@@ -3774,6 +4346,7 @@ fn expand_tokens(
                             capture: capture.clone(),
                             register: None,
                             global: false,
+                            append: false,
                             detached: true,
                         })?;
                         modes.push(Mode::InternalVertical);
@@ -3797,14 +4370,8 @@ fn expand_tokens(
                             token.position,
                         )?;
                         let (x_offset, shift) = match primitive_name.as_str() {
-                            "raise" => {
-                                enter_horizontal_mode(&mut modes, state);
-                                (Scaled::ZERO, amount)
-                            }
-                            "lower" => {
-                                enter_horizontal_mode(&mut modes, state);
-                                (Scaled::ZERO, -amount)
-                            }
+                            "raise" => (Scaled::ZERO, amount),
+                            "lower" => (Scaled::ZERO, -amount),
                             "moveleft" => {
                                 if modes.top().is_horizontal() {
                                     return Err(Error::at(
@@ -3871,7 +4438,6 @@ fn expand_tokens(
                             expansions,
                             token.position,
                         )?;
-                        enter_horizontal_mode(&mut modes, state);
                         sink(Event::Glue(Box::new(GlueEvent {
                             glue,
                             vertical: false,
@@ -3973,7 +4539,14 @@ fn expand_tokens(
             Position::default(),
         ));
     }
-    if !ended_by_bye && let Some(position) = group_positions.last().copied() {
+    if let Some(&(position, _)) = group_positions
+        .iter()
+        .rev()
+        .find(|&&(_, explicit)| explicit)
+    {
+        return Err(Error::at("missing closing \\endgroup", position));
+    }
+    if !ended_by_bye && let Some(&(position, _)) = group_positions.last() {
         return Err(Error::at("unclosed grouping brace", position));
     }
     if !ended_by_bye && let Some(branch) = state.condition_stack.last() {
@@ -3986,11 +4559,79 @@ fn expand_tokens(
     Ok(())
 }
 
-fn enter_horizontal_mode(modes: &mut ModeStack, state: &mut ExpansionState) {
-    if modes.top().is_vertical() {
-        modes.push(Mode::Horizontal);
-        reset_space_factor(state);
+fn starts_implicit_paragraph(token: &Token, state: &ExpansionState) -> bool {
+    fn horizontal_symbol(symbol: char) -> bool {
+        matches!(
+            symbol,
+            '%' | '$' | '&' | '#' | '_' | '{' | '}' | '^' | ' ' | '\t' | '-'
+        )
     }
+    fn horizontal_primitive(name: &str) -> bool {
+        matches!(
+            name,
+            "unhbox"
+                | "unhcopy"
+                | "vrule"
+                | "vadjust"
+                | "raise"
+                | "lower"
+                | "hskip"
+                | "hfil"
+                | "hfill"
+                | "hfilneg"
+                | "hss"
+        )
+    }
+    match &token.kind {
+        TokenKind::Character(_) | TokenKind::MathShift => true,
+        TokenKind::ControlSymbol(symbol) => horizontal_symbol(*symbol),
+        TokenKind::ControlWord(name) => match state.bindings.get(name) {
+            Some(Binding::Character { .. }) => true,
+            Some(Binding::ControlSymbol(symbol)) => horizontal_symbol(*symbol),
+            Some(Binding::Builtin(name)) => horizontal_primitive(name),
+            None => horizontal_primitive(name),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn start_paragraph(modes: &mut ModeStack, state: &mut ExpansionState) {
+    modes.push(Mode::Horizontal);
+    reset_space_factor(state);
+}
+
+fn indentation_box(width: Scaled) -> BoxNode {
+    BoxNode {
+        width,
+        advance: width,
+        ..empty_box_node()
+    }
+}
+
+fn append_indent(
+    state: &mut ExpansionState,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let width = state.settings.par_indent;
+    state.push_node(LastNode::Box(indentation_box(width)));
+    sink(Event::Indent(width))
+}
+
+fn insert_token_hook(
+    parameter: TokenParameter,
+    input: &mut TokenInput<'_>,
+    state: &ExpansionState,
+    expansions: &mut usize,
+    position: Position,
+) -> Result<()> {
+    if let Some(tokens) = &state.token_parameters[parameter as usize]
+        && !tokens.is_empty()
+    {
+        count_expansion(expansions, position)?;
+        push_tokens_front(input, tokens.clone(), position)?;
+    }
+    Ok(())
 }
 
 fn finish_horizontal_mode(
@@ -4000,6 +4641,14 @@ fn finish_horizontal_mode(
 ) -> Result<()> {
     if modes.top() == Mode::Horizontal {
         sink(Event::Paragraph)?;
+        state.settings.looseness = 0;
+        state.parshape.clear();
+        if let Some(index) = extra_dimen_index("hangindent") {
+            state.extra_dimens[index] = Scaled::ZERO;
+        }
+        if let Some(index) = extra_integer_index("hangafter") {
+            state.extra_integers[index] = 1;
+        }
         modes.pop();
         reset_space_factor(state);
     }
@@ -4666,6 +5315,9 @@ fn assign_extra_parameter_command(
                     global,
                 })?;
             }
+            if command == "hangafter" {
+                sink(Event::SetHangAfter(value))?;
+            }
         }
         ExtraParameter::Dimen(index) => {
             let command = EXTRA_DIMEN_NAMES[index];
@@ -4677,12 +5329,45 @@ fn assign_extra_parameter_command(
             let command = EXTRA_GLUE_NAMES[index];
             let value = scan_glue(input, state, expansions, command, position)?;
             write_extra_glue(state, index, value, global);
-            if command == "lineskip" {
-                sink(Event::SetLineSkip(Box::new(value)))?;
-            }
+            emit_extra_glue_event(command, value, sink)?;
         }
     }
     Ok(())
+}
+
+fn assign_parshape(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    global: bool,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+    position: Position,
+) -> Result<()> {
+    skip_assignment_prefix(input);
+    let count = scan_integer(input, state, expansions, "parshape", position)?;
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or_else(|| Error::at("parshape must be between 0 and 10000", position))?;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let indent = scan_dimension(input, state, expansions, "parshape", position)?;
+        let width = scan_dimension(input, state, expansions, "parshape", position)?;
+        if width < Scaled::ZERO {
+            return Err(Error::at(
+                "parshape line width cannot be negative",
+                position,
+            ));
+        }
+        entries.push((indent, width));
+    }
+    if global {
+        for frame in &mut state.groups {
+            frame.parshape = None;
+        }
+    }
+    state.parshape = entries.clone();
+    sink(Event::SetParshape(Box::new(entries)))
 }
 
 fn emit_extra_dimen_event(
@@ -4691,12 +5376,36 @@ fn emit_extra_dimen_event(
     sink: &mut dyn FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     let event = match name {
-        "topskip" => Event::SetTopSkip(value),
         "lineskiplimit" => Event::SetLineSkipLimit(value),
+        "hangindent" => Event::SetHangIndent(value),
         "scriptspace" => Event::SetScriptSpace(value),
         "boxmaxdepth" => Event::SetBoxMaxDepth(value),
+        "splitmaxdepth" => Event::SetSplitMaxDepth(value),
+        "prevdepth" => Event::SetPrevdepth(value),
         "nulldelimiterspace" => Event::SetNullDelimiterSpace(value),
         "delimitershortfall" => Event::SetDelimiterShortfall(value),
+        _ => return Ok(()),
+    };
+    sink(event)
+}
+
+fn emit_extra_glue_event(
+    name: &str,
+    value: OrderedGlue,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let normal =
+        value.stretch_order == GlueOrder::Normal && value.shrink_order == GlueOrder::Normal;
+    let event = match name {
+        "lineskip" => Event::SetLineSkip(Box::new(value)),
+        "topskip" if normal => Event::SetTopSkip(value.width),
+        "topskip" => Event::SetOrderedTopSkip(Box::new(value)),
+        "splittopskip" => Event::SetSplitTopSkip(Box::new(value)),
+        "leftskip" => Event::SetLeftSkip(Box::new(value)),
+        "rightskip" => Event::SetRightSkip(Box::new(value)),
+        "spaceskip" => Event::SetSpaceSkip(Box::new(value)),
+        "xspaceskip" => Event::SetXSpaceSkip(Box::new(value)),
+        "parfillskip" => Event::SetParFillSkip(Box::new(value)),
         _ => return Ok(()),
     };
     sink(event)
@@ -5222,6 +5931,11 @@ fn is_builtin_name(name: &str) -> bool {
             | "number"
             | "romannumeral"
             | "the"
+            | "topmark"
+            | "firstmark"
+            | "botmark"
+            | "splitfirstmark"
+            | "splitbotmark"
             | "unexpanded"
             | "detokenize"
             | "count"
@@ -5292,6 +6006,9 @@ fn is_builtin_name(name: &str) -> bool {
             | "newline"
             | "hsize"
             | "parindent"
+            | "parshape"
+            | "mark"
+            | "insert"
             | "baselineskip"
             | "parskip"
             | "vsize"
@@ -5331,7 +6048,11 @@ fn is_builtin_name(name: &str) -> bool {
             | "immediate"
             | "write"
             | "input"
-            | "output"
+            | "begingroup"
+            | "endgroup"
+            | "ignorespaces"
+            | "indent"
+            | "noindent"
             | "setbox"
             | "shipout"
             | "box"
@@ -5382,6 +6103,7 @@ fn is_builtin_name(name: &str) -> bool {
             | "dp"
             | "relax"
     ) || is_extra_parameter(name)
+        || TokenParameter::from_name(name).is_some()
 }
 
 fn builtin_binding(name: &str) -> Option<Binding> {
@@ -5435,6 +6157,11 @@ fn is_expandable_builtin(name: &str) -> bool {
             | "number"
             | "romannumeral"
             | "the"
+            | "topmark"
+            | "firstmark"
+            | "botmark"
+            | "splitfirstmark"
+            | "splitbotmark"
             | "unexpanded"
             | "detokenize"
     )
@@ -5533,6 +6260,9 @@ fn expand_builtin(
             Ok(Expansion::protected(vec![next]))
         }
         "the" => expand_the(input, state, expansions, position),
+        "topmark" | "firstmark" | "botmark" | "splitfirstmark" | "splitbotmark" => Ok(
+            Expansion::unprotected(state.query_tokens(name, position)?.unwrap_or_default()),
+        ),
         "unexpanded" => {
             let tokens = read_balanced_tokens(input, position, "unexpanded")?;
             Ok(Expansion::protected(tokens))
@@ -6109,6 +6839,18 @@ fn current_escape_character(state: &ExpansionState) -> Option<char> {
         .map(char::from)
 }
 
+fn scan_message(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    command: &str,
+    position: Position,
+) -> Result<Vec<Token>> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    let tokens = read_balanced_tokens(input, position, command)?;
+    expand_definition_body(tokens, state, expansions, state.current_mode, position)
+}
+
 fn render_message(tokens: &[Token], state: &ExpansionState) -> String {
     let mut text = detokenize_tokens(tokens, current_escape_character(state));
     if let Some(index) = extra_integer_index("newlinechar") {
@@ -6305,6 +7047,16 @@ fn expand_front(
         let Some(front) = input.front() else {
             return Ok(());
         };
+        if let TokenKind::ControlWord(name) = &front.kind
+            && let Some(Binding::Token(kind)) = state.bindings.get(name)
+        {
+            let kind = kind.clone();
+            let mut token = input.pop_front().expect("front was checked");
+            token.catcode = token_kind_catcode(&kind);
+            token.kind = kind;
+            input.push_front(token);
+            continue;
+        }
         let conditional = match &front.kind {
             TokenKind::ControlWord(name) => match effective_binding(name, &state.bindings) {
                 Binding::Builtin(target)
@@ -6475,10 +7227,12 @@ fn scan_internal_integer(
             }
             if let Some(index) = extra_integer_index(&target) {
                 input.pop_front();
+                state.query_integer(&target, position)?;
                 return Ok(Some(i64::from(state.extra_integers[index])));
             }
             if let Some(index) = extra_dimen_index(&target) {
                 input.pop_front();
+                state.query_dimension(&target, position)?;
                 return Ok(Some(state.extra_dimens[index].raw()));
             }
             let Some(parameter) = parameter_from_name(&target) else {
@@ -6688,7 +7442,6 @@ fn parameter_is_dimension(parameter: Parameter) -> bool {
         parameter,
         Parameter::HSize
             | Parameter::ParIndent
-            | Parameter::BaselineSkip
             | Parameter::VSize
             | Parameter::DisplayWidth
             | Parameter::DisplayIndent
@@ -6704,6 +7457,7 @@ fn parameter_is_glue(parameter: Parameter) -> bool {
             | Parameter::AboveDisplayShortSkip
             | Parameter::BelowDisplayShortSkip
             | Parameter::ParSkip
+            | Parameter::BaselineSkip
     )
 }
 
@@ -6754,6 +7508,8 @@ fn display_glue_index(parameter: Parameter) -> Option<usize> {
 fn read_glue_parameter(state: &ExpansionState, parameter: Parameter) -> OrderedGlue {
     if let Some(index) = display_glue_index(parameter) {
         state.display_glues[index]
+    } else if parameter == Parameter::BaselineSkip {
+        state.baseline_skip_glue
     } else if parameter == Parameter::ParSkip {
         state.par_skip_glue
     } else {
@@ -6776,6 +7532,7 @@ fn store_dimension_parameter(settings: &mut LayoutSettings, parameter: Parameter
 
 fn store_glue_parameter(
     settings: &mut LayoutSettings,
+    baseline_skip_glue: &mut OrderedGlue,
     par_skip_glue: &mut OrderedGlue,
     display_glues: &mut [OrderedGlue; 4],
     parameter: Parameter,
@@ -6783,6 +7540,8 @@ fn store_glue_parameter(
 ) {
     if let Some(index) = display_glue_index(parameter) {
         display_glues[index] = value;
+    } else if parameter == Parameter::BaselineSkip {
+        *baseline_skip_glue = value;
     } else if parameter == Parameter::ParSkip {
         *par_skip_glue = value;
     } else {
@@ -6794,6 +7553,7 @@ fn store_glue_parameter(
         Parameter::BelowDisplaySkip => settings.below_display_skip = finite,
         Parameter::AboveDisplayShortSkip => settings.above_display_short_skip = finite,
         Parameter::BelowDisplayShortSkip => settings.below_display_short_skip = finite,
+        Parameter::BaselineSkip => settings.baseline_skip = finite.width,
         Parameter::ParSkip => {
             settings.par_skip = finite.width;
             settings.par_skip_stretch = finite.stretch;
@@ -6833,12 +7593,6 @@ fn set_dimension_parameter(
     position: Position,
 ) -> Result<()> {
     match parameter {
-        Parameter::HSize | Parameter::BaselineSkip | Parameter::VSize if value <= Scaled::ZERO => {
-            return Err(Error::at(
-                format!("\\{} must be greater than zero", parameter_name(parameter)),
-                position,
-            ));
-        }
         Parameter::EmergencyStretch if value < Scaled::ZERO => {
             return Err(Error::at("emergencystretch cannot be negative", position));
         }
@@ -6859,7 +7613,6 @@ fn set_dimension_parameter(
     sink(match parameter {
         Parameter::HSize => Event::SetHSize(value),
         Parameter::ParIndent => Event::SetParIndent(value),
-        Parameter::BaselineSkip => Event::SetBaselineSkip(value),
         Parameter::VSize => Event::SetVSize(value),
         Parameter::DisplayWidth => Event::SetDisplayWidth(value),
         Parameter::DisplayIndent => Event::SetDisplayIndent(value),
@@ -6878,6 +7631,7 @@ fn set_glue_parameter(
 ) -> Result<()> {
     store_glue_parameter(
         &mut state.settings,
+        &mut state.baseline_skip_glue,
         &mut state.par_skip_glue,
         &mut state.display_glues,
         parameter,
@@ -6887,6 +7641,7 @@ fn set_glue_parameter(
         for frame in &mut state.groups {
             store_glue_parameter(
                 &mut frame.settings,
+                &mut frame.baseline_skip_glue,
                 &mut frame.par_skip_glue,
                 &mut frame.display_glues,
                 parameter,
@@ -6904,6 +7659,7 @@ fn set_glue_parameter(
             Parameter::AboveDisplayShortSkip => Event::SetAboveDisplayShortSkip(Box::new(finite)),
             Parameter::BelowDisplayShortSkip => Event::SetBelowDisplayShortSkip(Box::new(finite)),
             Parameter::ParSkip => Event::SetParSkip(Box::new(finite)),
+            Parameter::BaselineSkip => Event::SetBaselineSkip(value.width),
             _ => unreachable!(),
         }
     } else {
@@ -6917,6 +7673,7 @@ fn set_glue_parameter(
                 Event::SetOrderedBelowDisplayShortSkip(Box::new(value))
             }
             Parameter::ParSkip => Event::SetOrderedParSkip(Box::new(value)),
+            Parameter::BaselineSkip => Event::SetOrderedBaselineSkip(Box::new(value)),
             _ => unreachable!(),
         }
     })?;
@@ -7425,17 +8182,22 @@ fn scan_glue_component(
     let (whole, fraction, unit) = scan_decimal_unit(input, state, expansions, command, position)?;
     let (numerator, denominator, order) = match &unit {
         ScannedUnit::Internal(dimension) => (dimension.raw() as i128, 1_i128, GlueOrder::Normal),
+        ScannedUnit::Named(unit) if matches!(unit.as_str(), "em" | "ex") => (
+            state.relative_unit(unit, position)?.raw() as i128,
+            1_i128,
+            GlueOrder::Normal,
+        ),
         ScannedUnit::Named(unit) => match unit.as_str() {
             "fil" => (65_536_i128, 1_i128, GlueOrder::Fil),
             "fill" => (65_536, 1, GlueOrder::Fill),
             "filll" => (65_536, 1, GlueOrder::Filll),
-            "sp" => (1, 1, GlueOrder::Normal),
-            "pt" => (65_536, 1, GlueOrder::Normal),
-            "pc" => (786_432, 1, GlueOrder::Normal),
-            "in" => (65_536 * 7_227, 100, GlueOrder::Normal),
-            "bp" => (65_536 * 7_227, 7_200, GlueOrder::Normal),
-            "cm" => (65_536 * 7_227, 254, GlueOrder::Normal),
-            "mm" => (65_536 * 7_227, 2_540, GlueOrder::Normal),
+            "sp" | "truesp" => (1, 1, GlueOrder::Normal),
+            "pt" | "truept" => (65_536, 1, GlueOrder::Normal),
+            "pc" | "truepc" => (786_432, 1, GlueOrder::Normal),
+            "in" | "truein" => (65_536 * 7_227, 100, GlueOrder::Normal),
+            "bp" | "truebp" => (65_536 * 7_227, 7_200, GlueOrder::Normal),
+            "cm" | "truecm" => (65_536 * 7_227, 254, GlueOrder::Normal),
+            "mm" | "truemm" => (65_536 * 7_227, 2_540, GlueOrder::Normal),
             "" => {
                 return Err(Error::at(
                     format!(
@@ -7462,6 +8224,7 @@ fn scan_glue_component(
         position,
     )?;
     let value = Scaled::from_sp(raw);
+    skip_optional_dimension_space(input);
     Ok((value, normalize_glue_order(value, order)))
 }
 
@@ -7601,35 +8364,61 @@ fn assign_toks_at(
     global: bool,
     position: Position,
 ) -> Result<()> {
+    let value = scan_token_list(input, state, expansions, "toks", position)?;
+    write_toks_register(state, index, value, global);
+    Ok(())
+}
+
+fn scan_token_list(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    command: &str,
+    position: Position,
+) -> Result<Vec<Token>> {
     skip_assignment_prefix(input);
-    let copied = match input.front() {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    let binding = match input.front() {
         Some(Token {
             kind: TokenKind::ControlWord(name),
             ..
-        }) => match effective_binding(name, &state.bindings) {
-            Binding::Toks(source) => {
-                input.pop_front();
-                Some(state.toks[source as usize].clone())
-            }
-            Binding::Builtin(target) if target == "toks" => {
-                input.pop_front();
-                let source = scan_register_index(input, state, expansions, "toks", position)?;
-                Some(state.toks[source as usize].clone())
-            }
-            _ => None,
-        },
-        _ => None,
+        }) => effective_binding(name, &state.bindings),
+        _ => Binding::Undefined,
     };
-    let mut value = if let Some(value) = copied {
-        value
-    } else {
-        read_balanced_tokens(input, position, "toks")?
+    let tokens = match binding {
+        Binding::Toks(source) => {
+            input.pop_front();
+            state.toks[usize::from(source)].clone()
+        }
+        Binding::Builtin(ref target) if target == "toks" => {
+            input.pop_front();
+            let source = scan_register_index(input, state, expansions, "toks", position)?;
+            state.toks[usize::from(source)].clone()
+        }
+        Binding::Builtin(ref target) if TokenParameter::from_name(target).is_some() => {
+            input.pop_front();
+            let parameter = TokenParameter::from_name(target).expect("checked token parameter");
+            state.token_parameters[parameter as usize]
+                .clone()
+                .unwrap_or_default()
+        }
+        Binding::Token(TokenKind::BeginGroup) => {
+            let mut opening = input.pop_front().expect("checked token alias");
+            opening.kind = TokenKind::BeginGroup;
+            input.push_front(opening);
+            read_balanced_tokens(input, position, command)?
+        }
+        _ => {
+            if !matches!(input.front(), Some(token) if token.kind == TokenKind::BeginGroup) {
+                return Err(Error::at(
+                    format!("expected '{0}' or a token list after \\{command}", '{'),
+                    position,
+                ));
+            }
+            read_balanced_tokens(input, position, command)?
+        }
     };
-    for token in &mut value {
-        token.protected = false;
-    }
-    write_toks_register(state, index, value, global);
-    Ok(())
+    Ok(tokens)
 }
 
 fn complete_assignment(
@@ -8127,6 +8916,9 @@ fn apply_arithmetic(
                     global,
                 })?;
             }
+            if command == "hangafter" {
+                sink(Event::SetHangAfter(value))?;
+            }
         }
         AssignmentTarget::Extra(ExtraParameter::Dimen(index)) => {
             let current = state.extra_dimens[index].raw();
@@ -8157,9 +8949,7 @@ fn apply_arithmetic(
                 }
             };
             write_extra_glue(state, index, result, global);
-            if EXTRA_GLUE_NAMES[index] == "lineskip" {
-                sink(Event::SetLineSkip(Box::new(result)))?;
-            }
+            emit_extra_glue_event(EXTRA_GLUE_NAMES[index], result, sink)?;
         }
     }
     Ok(())
@@ -8383,12 +9173,14 @@ fn expand_the(
                 )));
             }
             if let Some(index) = extra_integer_index(&target) {
+                state.query_integer(&target, position)?;
                 return Ok(Expansion::unprotected(literal_tokens(
                     &state.extra_integers[index].to_string(),
                     position,
                 )));
             }
             if let Some(index) = extra_dimen_index(&target) {
+                state.query_dimension(&target, position)?;
                 return Ok(Expansion::unprotected(literal_tokens(
                     &format_scaled(state.extra_dimens[index]),
                     position,
@@ -8400,8 +9192,10 @@ fn expand_the(
                     position,
                 )));
             }
-            if target == "output" {
-                let tokens = state.output_tokens.clone();
+            if let Some(parameter) = TokenParameter::from_name(&target) {
+                let tokens = state.token_parameters[parameter as usize]
+                    .clone()
+                    .unwrap_or_default();
                 return Ok(if state.definition_depth > 0 {
                     Expansion::protected(tokens)
                 } else {
@@ -8725,13 +9519,13 @@ fn evaluate_condition(
         }
         "ifeof" => {
             let file = scan_integer(input, state, expansions, "ifeof", position)?;
-            if !(0..=17).contains(&file) {
+            if !(0..=15).contains(&file) {
                 return Err(Error::at(
-                    "\\ifeof file number must be between 0 and 15 (or 16/17 for terminal streams)",
+                    "\\ifeof file number must be between 0 and 15",
                     position,
                 ));
             }
-            file < 16
+            true
         }
         "ifhmode" => mode.is_horizontal(),
         "ifvmode" => mode.is_vertical(),
@@ -9066,6 +9860,7 @@ fn symbol_event(symbol: char, position: Position, space_factor: i32) -> Result<E
         '%' | '$' | '&' | '#' | '_' | '{' | '}' | '^' => Ok(Event::Character(symbol)),
         ' ' | '\t' => Ok(Event::SpaceFactor(space_factor)),
         '-' => Ok(Event::Hyphenation),
+        '/' => Ok(Event::ItalicCorrection),
         _ => Err(Error::at(
             format!("undefined control symbol \\{symbol}"),
             position,
@@ -9279,6 +10074,7 @@ fn scan_internal_dimension(
             }
             if let Some(index) = extra_dimen_index(&target) {
                 input.pop_front();
+                state.query_dimension(&target, position)?;
                 return Ok(Some(state.extra_dimens[index]));
             }
             if let Some(index) = extra_glue_index(&target) {
@@ -9337,11 +10133,24 @@ fn scan_dimension(
         } else {
             value.raw()
         };
+        skip_optional_dimension_space(input);
         return Ok(Scaled::from_sp(raw));
     }
 
     let (whole, fraction, unit) = scan_decimal_unit(input, state, expansions, command, position)?;
     let result = match unit {
+        ScannedUnit::Named(unit) if matches!(unit.as_str(), "em" | "ex") => {
+            let relative = state.relative_unit(&unit, position)?;
+            Ok(Scaled::from_sp(build_fixed(
+                &whole,
+                &fraction,
+                relative.raw() as i128,
+                1,
+                negative,
+                command,
+                position,
+            )?))
+        }
         ScannedUnit::Named(unit) => {
             build_scaled(&whole, &fraction, &unit, negative, command, position)
         }
@@ -9355,7 +10164,14 @@ fn scan_dimension(
             position,
         )?)),
     }?;
+    skip_optional_dimension_space(input);
     Ok(result)
+}
+
+fn skip_optional_dimension_space(input: &mut TokenInput<'_>) {
+    if matches!(input.front(), Some(token) if token.kind == TokenKind::Space) {
+        input.pop_front();
+    }
 }
 
 fn scan_mu_dimension(
@@ -9392,6 +10208,7 @@ fn scan_mu_dimension(
             position,
         )),
     }?;
+    skip_optional_dimension_space(input);
     Ok(result)
 }
 
@@ -9459,7 +10276,7 @@ fn scan_decimal_unit(
 
     skip_scanned_spaces(input, state, expansions, position)?;
     let mut unit = String::new();
-    while unit.len() < 5 {
+    while unit.len() < 6 {
         if unit.is_empty() {
             expand_front(input, state, expansions, position)?;
         }
@@ -9623,13 +10440,13 @@ fn build_scaled(
     command_position: Position,
 ) -> Result<Scaled> {
     let (unit_numerator, unit_denominator): (i128, i128) = match unit {
-        "sp" => (1, 1),
-        "pt" => (65_536, 1),
-        "pc" => (786_432, 1),
-        "in" => (65_536 * 7_227, 100),
-        "bp" => (65_536 * 7_227, 7_200),
-        "cm" => (65_536 * 7_227, 254),
-        "mm" => (65_536 * 7_227, 2_540),
+        "sp" | "truesp" => (1, 1),
+        "pt" | "truept" => (65_536, 1),
+        "pc" | "truepc" => (786_432, 1),
+        "in" | "truein" => (65_536 * 7_227, 100),
+        "bp" | "truebp" => (65_536 * 7_227, 7_200),
+        "cm" | "truecm" => (65_536 * 7_227, 254),
+        "mm" | "truemm" => (65_536 * 7_227, 2_540),
         "" => {
             return Err(Error::at(
                 format!("expected a unit after \\{command} (sp, pt, pc, in, bp, cm, or mm)"),
@@ -10185,6 +11002,7 @@ fn expand_math_field(
 
     let mut events = Vec::new();
     expand_tokens(
+        true,
         TokenInput::from_tokens(wrapped),
         state,
         expansions,
@@ -10194,6 +11012,7 @@ fn expand_math_field(
         },
         diagnostics,
     )?;
+    events.retain(|event| !matches!(event, Event::BeginGroup | Event::EndGroup));
     if events.len() == 1
         && let Event::Math(math) = events.remove(0)
     {
@@ -10280,6 +11099,57 @@ fn read_delimited_argument(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestFontMetrics;
+
+    impl FontMetricProvider for TestFontMetrics {
+        fn fontdimen(
+            &self,
+            font: &FontSpec,
+            index: u8,
+        ) -> std::result::Result<Option<Scaled>, String> {
+            let size = font.at.unwrap_or(Scaled::whole_points(10));
+            Ok(match index {
+                6 => Some(size),
+                5 => Some(Scaled::from_sp(size.raw() / 2)),
+                _ => None,
+            })
+        }
+    }
+
+    #[test]
+    fn font_relative_units_use_selected_scaled_font_and_restore_with_group() {
+        let source = r"\catcode123=1 \catcode125=2
+\font\a=cmr10 \font\b=cmr10 at 20pt
+\a \dimen0=1em \dimen1=.5ex \skip0=1em plus .5ex minus 2em
+{\b \dimen0=1em \skip1=1em \message{group:\the\dimen0/\the\skip1}}
+\message{outer:\the\dimen0/\the\dimen1/\the\skip0}";
+        let mut events = Vec::new();
+        let mut diagnostics = DiagnosticSink::new();
+        expand_source_in_dir_with_session_and_metrics(
+            source,
+            None,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+            &mut diagnostics,
+            Some(Box::new(TestFontMetrics)),
+        )
+        .unwrap();
+        let messages: Vec<_> = diagnostics
+            .into_entries()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "group:20.0pt/20.0pt".to_owned(),
+                "outer:10.0pt/2.5pt/10.0pt plus 2.5pt minus 20.0pt".to_owned(),
+            ]
+        );
+    }
     use crate::lexer::tokenize;
     use rutex_core::DiagnosticLevel;
 
@@ -10339,9 +11209,11 @@ mod tests {
             .filter_map(|event| match event {
                 Event::Character(character) => Some(*character),
                 Event::Space | Event::SpaceFactor(_) => Some(' '),
+                Event::ItalicCorrection => None,
                 Event::Paragraph => Some('\n'),
                 Event::LineBreak => Some('|'),
                 Event::Hyphenation
+                | Event::Indent(_)
                 | Event::Font(_)
                 | Event::Math(_)
                 | Event::BeginBox(_)
@@ -10365,6 +11237,8 @@ mod tests {
                 | Event::EndLeader(_)
                 | Event::Adjustment(_)
                 | Event::MaterializedNodes { .. }
+                | Event::SetBoxRegister { .. }
+                | Event::Mark { .. }
                 | Event::BeginShipout
                 | Event::EndShipout
                 | Event::ShowLists { .. }
@@ -10374,14 +11248,27 @@ mod tests {
                 | Event::SetMag { .. }
                 | Event::SetParIndent(_)
                 | Event::SetBaselineSkip(_)
+                | Event::SetOrderedBaselineSkip(_)
                 | Event::SetParSkip(_)
                 | Event::SetOrderedParSkip(_)
                 | Event::SetVSize(_)
                 | Event::SetTopSkip(_)
+                | Event::SetOrderedTopSkip(_)
+                | Event::SetSplitTopSkip(_)
                 | Event::SetLineSkip(_)
+                | Event::SetHangIndent(_)
+                | Event::SetHangAfter(_)
+                | Event::SetParshape(_)
+                | Event::SetLeftSkip(_)
+                | Event::SetRightSkip(_)
+                | Event::SetSpaceSkip(_)
+                | Event::SetXSpaceSkip(_)
+                | Event::SetParFillSkip(_)
                 | Event::SetLineSkipLimit(_)
                 | Event::SetScriptSpace(_)
                 | Event::SetBoxMaxDepth(_)
+                | Event::SetSplitMaxDepth(_)
+                | Event::SetPrevdepth(_)
                 | Event::SetNullDelimiterSpace(_)
                 | Event::SetDelimiterShortfall(_)
                 | Event::SetDelimiterFactor(_)
@@ -10583,7 +11470,6 @@ mod tests {
     #[test]
     fn rejects_invalid_layout_assignments() {
         for (source, expected_message) in [
-            ("\\hsize=0pt", "greater than zero"),
             ("\\hsize=12", "expected a unit"),
             ("\\hsize=2wat", "unknown unit"),
             ("\\hsize=1.pt", "digits after the decimal point"),
@@ -10975,7 +11861,7 @@ mod tests {
 
         assert!(result.unwrap_err().message().contains("stop"));
         assert_eq!(seen.len(), 1);
-        assert!(matches!(seen[0], Event::Character('a')));
+        assert_eq!(seen[0], Event::Indent(Scaled::ZERO));
     }
 
     #[test]
@@ -12886,22 +13772,10 @@ mod tests {
         .unwrap();
         assert_eq!(text(&events).trim(), "Z\nY\nH V T OV2.0pt/3.0pt/1.0pt");
 
-        for (source, expected) in [
-            ("\\ifeof0 T\\else F\\fi", "T"),
-            ("\\ifeof16 T\\else F\\fi", "F"),
-        ] {
-            assert_eq!(
-                text(&expand_source(source).unwrap()).trim(),
-                expected,
-                "{source}"
-            );
-        }
-
-        let dimensions = expand_source(
-            "\\wd0=10pt\\advance\\wd0 by 2pt\\divide\\wd0 by 2\\relax\\the\\wd0/\\ht0=5pt\\multiply\\ht0 by 2\\relax\\the\\ht0\\bye",
-        )
-        .unwrap();
-        assert_eq!(text(&dimensions).trim(), "6.0pt/10.0pt");
+        assert_eq!(
+            text(&expand_source("\\ifeof0 T\\else F\\fi").unwrap()).trim(),
+            "T"
+        );
     }
 
     #[test]

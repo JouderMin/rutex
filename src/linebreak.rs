@@ -10,7 +10,8 @@
 use std::array;
 
 use crate::boxes::{
-    FORCED_BREAK_PENALTY, GlueOrder, HBox, HItem, INFINITE_PENALTY, Scaled, accumulate_item_metrics,
+    FORCED_BREAK_PENALTY, GlueOrder, HBox, HItem, INFINITE_PENALTY, OrderedGlue, Scaled,
+    accumulate_item_metrics,
 };
 
 const INF_BAD: i64 = 10_000;
@@ -58,6 +59,83 @@ impl Default for LineBreakOptions {
             looseness: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineGlue {
+    pub left: OrderedGlue,
+    pub right: OrderedGlue,
+    pub parfill: OrderedGlue,
+}
+
+impl Default for LineGlue {
+    fn default() -> Self {
+        Self {
+            left: OrderedGlue::fixed(Scaled::ZERO),
+            right: OrderedGlue::fixed(Scaled::ZERO),
+            parfill: OrderedGlue::fixed(Scaled::ZERO),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineShape<'a> {
+    pub hsize: Scaled,
+    pub hang_indent: Scaled,
+    pub hang_after: i32,
+    pub parshape: &'a [(Scaled, Scaled)],
+}
+
+impl<'a> LineShape<'a> {
+    pub fn uniform(hsize: Scaled) -> Self {
+        Self {
+            hsize,
+            hang_indent: Scaled::ZERO,
+            hang_after: 1,
+            parshape: &[],
+        }
+    }
+
+    fn is_uniform(&self) -> bool {
+        self.parshape.is_empty() && self.hang_indent == Scaled::ZERO
+    }
+
+    fn spec(&self, line_index: usize) -> (Scaled, Scaled) {
+        if let Some(last) = self.parshape.last() {
+            let entry = self.parshape.get(line_index).unwrap_or(last);
+            return *entry;
+        }
+        let line_number = line_index as i32 + 1;
+        let indented = if self.hang_after >= 0 {
+            line_number > self.hang_after
+        } else {
+            line_number <= -self.hang_after
+        };
+        (
+            if indented {
+                self.hang_indent
+            } else {
+                Scaled::ZERO
+            },
+            self.hsize,
+        )
+    }
+
+    fn indent(&self, line_index: usize) -> Scaled {
+        self.spec(line_index).0
+    }
+
+    fn width(&self, line_index: usize, fallback: Scaled) -> Scaled {
+        if self.parshape.is_empty() {
+            fallback
+        } else {
+            self.spec(line_index).1
+        }
+    }
+}
+
+fn glue_is_zero(glue: OrderedGlue) -> bool {
+    glue.width == Scaled::ZERO && glue.stretch == Scaled::ZERO && glue.shrink == Scaled::ZERO
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,14 +214,27 @@ pub fn break_paragraph_with_options(
     options: LineBreakOptions,
 ) -> Vec<HBox> {
     let mut workspace = LineBreakWorkspace::default();
-    break_paragraph_with_hyphenation(items, None, target_width, options, &mut workspace)
+    break_paragraph_with_hyphenation(
+        items,
+        None,
+        target_width,
+        options,
+        true,
+        LineGlue::default(),
+        LineShape::uniform(target_width),
+        &mut workspace,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn break_paragraph_with_hyphenation(
     items: &[HItem],
     hyphenated_items: Option<&[HItem]>,
     target_width: Scaled,
     options: LineBreakOptions,
+    ragged_last: bool,
+    line_glue: LineGlue,
+    line_shape: LineShape<'_>,
     workspace: &mut LineBreakWorkspace,
 ) -> Vec<HBox> {
     let has_internal_forced_break = items
@@ -155,8 +246,10 @@ pub(crate) fn break_paragraph_with_hyphenation(
             items,
             hyphenated_items.unwrap_or(items),
             target_width,
-            true,
+            ragged_last,
             options,
+            line_glue,
+            line_shape,
             workspace,
         );
     }
@@ -175,8 +268,10 @@ pub(crate) fn break_paragraph_with_hyphenation(
             block,
             alternate,
             target_width,
-            index + 1 == block_count,
+            ragged_last && index + 1 == block_count,
             options,
+            line_glue,
+            line_shape,
             workspace,
         ));
     }
@@ -191,17 +286,26 @@ fn is_forced_break(item: &HItem) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn break_block(
     unhyphenated: &[HItem],
     hyphenated: &[HItem],
     target_width: Scaled,
     ragged_last: bool,
     options: LineBreakOptions,
+    line_glue: LineGlue,
+    line_shape: LineShape<'_>,
     workspace: &mut LineBreakWorkspace,
 ) -> Vec<HBox> {
-    if let Some(lines) =
-        try_first_pass_with(unhyphenated, target_width, ragged_last, options, workspace)
-    {
+    if let Some(lines) = try_first_pass_with(
+        unhyphenated,
+        target_width,
+        ragged_last,
+        options,
+        line_glue,
+        line_shape,
+        workspace,
+    ) {
         return lines;
     }
 
@@ -217,6 +321,8 @@ fn break_block(
         ragged_last,
         options,
         second,
+        line_glue,
+        line_shape,
         workspace,
     )
     .expect("the tolerance pass can always create an artificial break");
@@ -240,6 +346,8 @@ fn break_block(
         ragged_last,
         options,
         emergency,
+        line_glue,
+        line_shape,
         workspace,
     ) {
         result.lines
@@ -253,6 +361,8 @@ pub(crate) fn try_first_pass_with(
     target_width: Scaled,
     ragged_last: bool,
     options: LineBreakOptions,
+    line_glue: LineGlue,
+    line_shape: LineShape<'_>,
     scratch: &mut LineBreakWorkspace,
 ) -> Option<Vec<HBox>> {
     if options.pretolerance < 0 {
@@ -264,7 +374,16 @@ pub(crate) fn try_first_pass_with(
         emergency_stretch: 0,
         allow_artificial: false,
     };
-    let result = break_block_once(items, target_width, ragged_last, options, first, scratch)?;
+    let result = break_block_once(
+        items,
+        target_width,
+        ragged_last,
+        options,
+        first,
+        line_glue,
+        line_shape,
+        scratch,
+    )?;
     (options.looseness == 0 || result.actual_looseness == options.looseness).then_some(result.lines)
 }
 
@@ -289,12 +408,15 @@ pub(crate) struct LineBreakWorkspace {
     start_metrics: Vec<Metrics>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn break_block_once(
     block: &[HItem],
     target_width: Scaled,
     ragged_last: bool,
     options: LineBreakOptions,
     pass: Pass,
+    line_glue: LineGlue,
+    line_shape: LineShape<'_>,
     scratch: &mut LineBreakWorkspace,
 ) -> Option<PassResult> {
     let LineBreakWorkspace {
@@ -366,12 +488,15 @@ fn break_block_once(
         shrinks,
         target_width,
         pass.allow_discretionaries,
+        line_glue,
+        line_shape,
         first_overfull,
         line_metrics,
         line_metric_rows,
         start_metrics,
     );
-    let track_line_counts = options.looseness != 0;
+    let uniform_shape = line_shape.is_uniform();
+    let track_line_counts = options.looseness != 0 || !uniform_shape;
     paths.clear();
     rows.clear();
     let mut max_slots = 0usize;
@@ -388,10 +513,10 @@ fn break_block_once(
 
         if break_index <= start_overfull
             && let Some((score, demerits)) = score_transition(
-                start_metrics[break_index],
+                add_line_indent(start_metrics[break_index], line_shape.indent(0)),
                 breakpoints[break_index],
                 false,
-                target_width,
+                line_shape.width(0, target_width),
                 is_ragged_final,
                 options,
                 pass,
@@ -417,23 +542,34 @@ fn break_block_once(
             {
                 continue;
             }
-            let Some((score, line_demerits)) = score_transition(
-                line_metrics[line_metric_rows[previous_break] + break_index - previous_break - 1],
-                breakpoints[break_index],
-                breakpoints[previous_break].hyphenated,
-                target_width,
-                is_ragged_final,
-                options,
-                pass,
-            ) else {
-                continue;
-            };
             for previous_slot in 0..previous_row.slots {
                 let previous_states = &completed[previous_row.start + previous_slot];
                 let destination_slot = if track_line_counts {
                     previous_slot + 1
                 } else {
                     0
+                };
+                let line_number = if track_line_counts {
+                    previous_slot + 1
+                } else {
+                    0
+                };
+                let metrics = add_line_indent(
+                    line_metrics
+                        [line_metric_rows[previous_break] + break_index - previous_break - 1],
+                    line_shape.indent(line_number),
+                );
+                let line_target = line_shape.width(line_number, target_width);
+                let Some((score, line_demerits)) = score_transition(
+                    metrics,
+                    breakpoints[break_index],
+                    breakpoints[previous_break].hyphenated,
+                    line_target,
+                    is_ragged_final,
+                    options,
+                    pass,
+                ) else {
+                    continue;
                 };
                 let destination = &mut current_rows[destination_slot];
                 for (previous_fitness, previous_path) in previous_states.iter().enumerate() {
@@ -487,6 +623,8 @@ fn break_block_once(
                         line_metrics,
                         line_metric_rows,
                         start_metrics,
+                        line_shape,
+                        options,
                     );
                 }
             }
@@ -567,15 +705,20 @@ fn break_block_once(
                         break_index,
                         ratio,
                         order,
+                        line_glue,
+                        line_index + 1 == line_count,
+                        line_shape,
+                        line_index,
                     );
                     let is_ragged_final = ragged_last && line_index + 1 == line_count;
+                    let line_target = line_shape.width(line_index, target_width);
                     if !is_ragged_final
                         && ratio.is_finite()
                         && ratio >= -1.0
-                        && boxed.width != target_width
+                        && boxed.width != line_target
                         && let Some(glue_index) = first_glue
                     {
-                        let residual = target_width - boxed.width;
+                        let residual = line_target - boxed.width;
                         let adjusted = match &mut boxed.items[glue_index] {
                             HItem::Glue(glue) => {
                                 glue.width += residual;
@@ -598,6 +741,7 @@ fn break_block_once(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_line(
     block: &[HItem],
     breakpoints: &[Breakpoint],
@@ -605,6 +749,10 @@ fn materialize_line(
     break_index: usize,
     ratio: f64,
     order: u8,
+    line_glue: LineGlue,
+    final_line: bool,
+    line_shape: LineShape<'_>,
+    line_index: usize,
 ) -> (HBox, Option<usize>) {
     let start = previous_break.map_or(0, |index| breakpoints[index].index + 1);
     let end = breakpoints[break_index].index;
@@ -640,6 +788,27 @@ fn materialize_line(
         accumulate_item_metrics(&materialized, width, height, depth);
         items.push(materialized);
     };
+    if !glue_is_zero(line_glue.left) {
+        push_item(
+            &mut items,
+            &HItem::OrderedGlue(line_glue.left),
+            &mut width,
+            &mut height,
+            &mut depth,
+            &mut first_glue,
+        );
+    }
+    let indent = line_shape.indent(line_index);
+    if indent != Scaled::ZERO {
+        push_item(
+            &mut items,
+            &HItem::Kern(indent),
+            &mut width,
+            &mut height,
+            &mut depth,
+            &mut first_glue,
+        );
+    }
     if let Some(previous) = previous_break
         && let Some(HItem::Discretionary(discretionary)) = block.get(breakpoints[previous].index)
     {
@@ -691,6 +860,26 @@ fn materialize_line(
                 &mut first_glue,
             );
         }
+    }
+    if !glue_is_zero(line_glue.right) {
+        push_item(
+            &mut items,
+            &HItem::OrderedGlue(line_glue.right),
+            &mut width,
+            &mut height,
+            &mut depth,
+            &mut first_glue,
+        );
+    }
+    if final_line && !glue_is_zero(line_glue.parfill) {
+        push_item(
+            &mut items,
+            &HItem::OrderedGlue(line_glue.parfill),
+            &mut width,
+            &mut height,
+            &mut depth,
+            &mut first_glue,
+        );
     }
     (
         HBox {
@@ -762,6 +951,8 @@ fn first_overfull_breakpoints(
     shrinks: &[Vec<i64>; 4],
     target_width: Scaled,
     allow_discretionaries: bool,
+    line_glue: LineGlue,
+    line_shape: LineShape<'_>,
     first_overfull: &mut Vec<usize>,
     line_metrics: &mut Vec<Metrics>,
     line_metric_rows: &mut Vec<usize>,
@@ -771,12 +962,19 @@ fn first_overfull_breakpoints(
     line_metrics.clear();
     line_metric_rows.clear();
     line_metric_rows.reserve(breakpoints.len() + 1);
-    let target = target_width.raw();
+    let target = if line_shape.parshape.is_empty() {
+        target_width.raw()
+    } else {
+        (0..breakpoints.len())
+            .map(|line| line_shape.width(line, target_width).raw())
+            .max()
+            .unwrap_or(target_width.raw())
+    };
     for previous in 0..breakpoints.len() {
         line_metric_rows.push(line_metrics.len());
         let mut first = breakpoints.len();
         for candidate in previous + 1..breakpoints.len() {
-            let metrics = if allow_discretionaries {
+            let mut metrics = if allow_discretionaries {
                 transition_metrics(
                     block,
                     breakpoints,
@@ -785,6 +983,7 @@ fn first_overfull_breakpoints(
                     shrinks,
                     Some(previous),
                     candidate,
+                    line_glue,
                 )
             } else {
                 prefix_metrics(
@@ -795,6 +994,9 @@ fn first_overfull_breakpoints(
                     breakpoints[candidate].index,
                 )
             };
+            if !allow_discretionaries {
+                metrics = add_line_glue(metrics, line_glue, candidate + 1 == breakpoints.len());
+            }
             let overfull =
                 metrics.width > target && metrics.width.saturating_sub(metrics.shrink) > target;
             line_metrics.push(metrics);
@@ -810,7 +1012,7 @@ fn first_overfull_breakpoints(
     start_metrics.clear();
     let mut start_overfull = breakpoints.len();
     for candidate in 0..breakpoints.len() {
-        let metrics = if allow_discretionaries {
+        let mut metrics = if allow_discretionaries {
             transition_metrics(
                 block,
                 breakpoints,
@@ -819,10 +1021,14 @@ fn first_overfull_breakpoints(
                 shrinks,
                 None,
                 candidate,
+                line_glue,
             )
         } else {
             prefix_metrics(widths, stretches, shrinks, 0, breakpoints[candidate].index)
         };
+        if !allow_discretionaries {
+            metrics = add_line_glue(metrics, line_glue, candidate + 1 == breakpoints.len());
+        }
         let overfull =
             metrics.width > target && metrics.width.saturating_sub(metrics.shrink) > target;
         start_metrics.push(metrics);
@@ -849,8 +1055,10 @@ fn insert_artificial_break(
     line_metrics: &[Metrics],
     line_metric_rows: &[usize],
     start_metrics: &[Metrics],
+    line_shape: LineShape<'_>,
+    options: LineBreakOptions,
 ) -> bool {
-    if break_index < start_overfull {
+    if destination_slot == 0 && break_index < start_overfull {
         return false;
     }
     for (index, row) in rows.iter().take(break_index).enumerate() {
@@ -859,6 +1067,7 @@ fn insert_artificial_break(
             .flatten()
             .any(Option::is_some)
             && break_index < first_overfull[index]
+            && line_shape.is_uniform()
         {
             return false;
         }
@@ -866,6 +1075,14 @@ fn insert_artificial_break(
 
     let ragged_final = ragged_last && break_index + 1 == breakpoints.len();
     let mut best: Option<ArtificialChoice> = None;
+    let line_demerits = |score: &LineScore| {
+        let base = options.line_penalty.saturating_add(score.badness);
+        if base > 0 {
+            base.saturating_mul(base)
+        } else {
+            0
+        }
+    };
     let mut consider = |total: i64, previous: Option<(u32, u32, u32)>, score: LineScore| {
         if best.as_ref().is_none_or(|best| total < best.demerits) {
             best = Some(ArtificialChoice {
@@ -877,32 +1094,46 @@ fn insert_artificial_break(
     };
 
     if destination_slot == 0 && break_index == start_overfull {
-        let metrics = start_metrics[break_index];
+        let metrics = add_line_indent(start_metrics[break_index], line_shape.indent(0));
         let score = score_line(
             Scaled::from_sp(metrics.width),
             metrics.stretch,
             metrics.stretch_order,
             metrics.shrink,
             metrics.shrink_order,
-            target_width,
+            line_shape.width(0, target_width),
             ragged_final,
         )
         .expect("line scoring is total");
-        consider(0, None, score);
+        let artificial_cost = if line_shape.is_uniform() {
+            0
+        } else {
+            line_demerits(&score)
+        };
+        consider(artificial_cost, None, score);
     }
 
     for (index, row) in rows.iter().take(break_index).enumerate() {
-        if first_overfull[index] != break_index {
+        if line_shape.is_uniform() && first_overfull[index] != break_index {
             continue;
         }
-        let metrics = line_metrics[line_metric_rows[index] + break_index - index - 1];
+        let line_number = if track_line_counts {
+            destination_slot
+        } else {
+            0
+        };
+        let metric_index = line_metric_rows[index] + break_index - index - 1;
+        if metric_index >= line_metric_rows[index + 1] {
+            continue;
+        }
+        let metrics = add_line_indent(line_metrics[metric_index], line_shape.indent(line_number));
         let score = score_line(
             Scaled::from_sp(metrics.width),
             metrics.stretch,
             metrics.stretch_order,
             metrics.shrink,
             metrics.shrink_order,
-            target_width,
+            line_shape.width(line_number, target_width),
             ragged_final,
         )
         .expect("line scoring is total");
@@ -918,7 +1149,11 @@ fn insert_artificial_break(
             for (fitness, state) in paths[row.start + previous_slot].iter().enumerate() {
                 if let Some(state) = state {
                     consider(
-                        state.demerits,
+                        state.demerits.saturating_add(if line_shape.is_uniform() {
+                            0
+                        } else {
+                            line_demerits(&score)
+                        }),
                         Some((index as u32, fitness as u32, previous_slot as u32)),
                         score,
                     );
@@ -949,6 +1184,7 @@ fn transition_metrics(
     shrinks: &[Vec<i64>; 4],
     previous: Option<usize>,
     current: usize,
+    line_glue: LineGlue,
 ) -> Metrics {
     let start = previous.map_or(0, |index| breakpoints[index].index + 1);
     let end = breakpoints[current].index;
@@ -960,6 +1196,35 @@ fn transition_metrics(
     }
     if let Some(HItem::Discretionary(discretionary)) = block.get(end) {
         add_metrics(&mut metrics, sequence_metrics(&discretionary.pre_break));
+    }
+    add_line_glue(metrics, line_glue, current + 1 == breakpoints.len())
+}
+
+fn add_line_glue(mut metrics: Metrics, line_glue: LineGlue, final_line: bool) -> Metrics {
+    if !glue_is_zero(line_glue.left) {
+        add_metrics(
+            &mut metrics,
+            item_metrics(&HItem::OrderedGlue(line_glue.left)),
+        );
+    }
+    if !glue_is_zero(line_glue.right) {
+        add_metrics(
+            &mut metrics,
+            item_metrics(&HItem::OrderedGlue(line_glue.right)),
+        );
+    }
+    if final_line && !glue_is_zero(line_glue.parfill) {
+        add_metrics(
+            &mut metrics,
+            item_metrics(&HItem::OrderedGlue(line_glue.parfill)),
+        );
+    }
+    metrics
+}
+
+fn add_line_indent(mut metrics: Metrics, indent: Scaled) -> Metrics {
+    if indent != Scaled::ZERO {
+        add_metrics(&mut metrics, item_metrics(&HItem::Kern(indent)));
     }
     metrics
 }
@@ -1032,7 +1297,9 @@ fn score_line(
     } else {
         (difference as f64 / shrink as f64, shrink_order)
     };
-    let badness = if ratio == f64::NEG_INFINITY || ratio < -1.0 {
+    let badness = if difference > 0 && stretch_order > 0 {
+        0
+    } else if ratio == f64::NEG_INFINITY || ratio < -1.0 {
         AWFUL_BAD
     } else if ratio == f64::INFINITY {
         INF_BAD

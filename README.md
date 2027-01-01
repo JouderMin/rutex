@@ -64,16 +64,20 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - `\long`, `\outer`, and `\protected` prefixes; `\noexpand`, `\unexpanded`, `\expanded`, `\futurelet`, `\uppercase`, `\lowercase`, and `\csname...\endcsname`.
 - Numeric, character, box, mode, and definition conditionals, including `\if`, `\ifcat`, `\ifnum`, `\ifdim`, `\ifodd`, `\ifcase`, `\ifx`, `\ifdefined`, and `\ifcsname`.
 - Count, dimension, glue, mu glue, token, and box registers with `*def` aliases, arithmetic, group restoration, `\the`, `\afterassignment`, and `\aftergroup`.
+- Explicit groups with `\begingroup` and `\endgroup`, expandable space skipping with `\ignorespaces`, and scoped `\everypar`, `\everyhbox`, `\everyvbox`, `\everymath`, and `\everydisplay` token lists.
 - Lazy tokenization so `\catcode`, `\endlinechar`, active characters, and `^^` notation affect later input immediately.
 
 ### Paragraphs, spacing, and output
 
-- Knuth–Plass line breaking with four fitness classes, demerits, hyphen penalties, emergency stretch, forced breaks, and `\looseness` retries.
+- `\indent` and `\noindent` start paragraphs explicitly. Implicit and explicit indentation take their width at insertion time.
+- Knuth–Plass line breaking with four fitness classes, demerits, hyphen penalties, emergency stretch, forced breaks, per-line `\parshape`/hanging shapes, and `\looseness` retries.
+- TFM-relative `em`/`ex` units, ordered `\baselineskip`/`\topskip`/`\splittopskip`, `\leftskip`, `\rightskip`, `\parfillskip`, and space-factor-aware `\spaceskip`/`\xspaceskip`.
 - Knuth–Liang hyphenation from runtime `\patterns`, run-global `\hyphenation` exceptions, `\lefthyphenmin`, `\righthyphenmin`, and manual `\-`.
 - Ordered glue including `fil`, `fill`, and `filll`; `\hskip`, `\vskip`, `\hfil`, `\hfill`, `\hfilneg`, `\hss`, `\vfil`, `\vfill`, `\vfilneg`, `\vss`, and `\penalty`.
 - Explicit `\hbox`, `\vbox`, `\vtop`, and math `\vcenter`; horizontal/vertical rules, `\kern`, raise/lower, moveleft/moveright, forced page breaks, and A4 pagination.
-- Custom `\output` execution after pagination: each page is placed in box 255, the output routine runs with retained macro state, and boxes emitted by `\shipout` become final pages. Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
-- Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` with actual text metrics and group scope.
+- Incremental `\output` execution: forced page breaks hand box 255, `\outputpenalty`, and page marks to the output routine during expansion, so global assignments affect the next page. Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
+- Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` using vertical penalty/glue breakpoints, depth limits, and remainder top-skip.
+- Live paragraph and page state: `\prevgraf`, `\badness`, `\prevdepth`, `\pagegoal`, `\pagetotal`, `\pagedepth`, and page stretch/shrink queries.
 - Node operations and extraction: `\lastskip`, `\lastkern`, `\lastpenalty`, `\lastnodetype`, `\unskip`, `\unkern`, `\unpenalty`, `\vadjust`, and horizontal/vertical `\leaders`, `\cleaders`, and `\xleaders`.
 - Parallel paragraph breaking for larger documents, deferred hyphenation, cached shaping, reusable workspaces, and a `mimalloc` CLI allocator.
 
@@ -103,9 +107,10 @@ Hello, plain world!
 \bye
 ```
 
-`\bye` expands to `\par\vfill\supereject\end`. The paginator fills the final page, seeds box 255, executes `\plainoutput`, and ships the headline, page body, and footline. `\eject`, custom `\headline` and `\footline` definitions, and simple custom `\output` routines work through the same path.
 
-The output pass currently runs after pre-pagination. It does not yet model the full asynchronous TeX page builder or insertion/mark shipping.
+`\bye` expands to `\par\vfill\supereject\end`. The page builder fills the final page, seeds box 255, executes `\plainoutput`, and ships the headline, page body, and footline. `\eject`, custom `\headline` and `\footline` definitions, and custom `\output` routines work through the same path.
+
+The page builder emits pages at forced breaks and preserves the remainder. `\insert` captures material into its insert box register; full floating-insert splitting and split marks remain under development.
 
 ## Hyphenation and Looseness
 
@@ -156,7 +161,7 @@ Display math centers a block on `\hsize`, supports `\eqno`/`\leqno`, and uses as
 
 `crates/rutex-primitives` records the 551 named primitives registered by an INITEX pdfTeX 1.40.29 baseline: 322 TeX82, 70 eTeX, and 159 pdfTeX extensions. Plain TeX and LaTeX macros are excluded.
 
-Current coverage is 145 `Supported`, 122 `Partial`, 8 `Internal`, and 276 `Missing`.
+Current coverage is 165 `Supported`, 127 `Partial`, 8 `Internal`, and 251 `Missing`.
 
 ```rust
 use rutex_primitives::{Coverage, lookup, summary};
@@ -166,7 +171,7 @@ assert_eq!(lookup("\\pdfoutput").unwrap().origin.to_string(), "pdfTeX");
 println!("{:?}", summary());
 ```
 
-Alignment environments, marks/inserts, asynchronous page-builder state, remaining math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
+Alignment environments, full insert-page semantics, split marks, remaining math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
 
 ## Development
 

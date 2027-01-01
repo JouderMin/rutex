@@ -4,7 +4,7 @@
 
 `rutex` is a Rust 2024 workspace. The root crate in `src/` owns layout, line breaking, boxes, XDV adaptation, and the CLI. `crates/` separates core types, font discovery, macro expansion, math, XDV serialization, and the primitive matrix. `tests/` holds integration tests plus Plain TeX and hyphenation fixtures; `examples/` holds runnable samples.
 
-Expansion streams semantics into `LayoutAccumulator`; shared captures return materialized box metrics to macro state. Materialized box registers, node extraction, leaders, motion, `\vadjust`, and `\vsplit` bridge expansion and layout. Installed `\output` routines paginate content, use box 255, and ship captured boxes. `src/xdv.rs` writes XDV; `src/main.rs` runs `xdvipdfmx` by default.
+Expansion streams semantics into `LayoutAccumulator`; shared captures and query providers return materialized box metrics and live paragraph/page state to macro expansion. Materialized box registers, node extraction, leaders, motion, `\vadjust`, and `\vsplit` bridge expansion and layout. Installed `\output` routines run when forced page breaks become ready, use box 255, and ship captured boxes. `src/xdv.rs` writes XDV; `src/main.rs` runs `xdvipdfmx` by default.
 
 Never commit `target/`, TeX outputs, probe artifacts, or generated example PDFs/XDV; `.gitignore` covers them.
 
