@@ -333,6 +333,13 @@ pub enum VItem {
         /// One copy of the repeated material.
         boxed: Box<VItem>,
     },
+    /// A page mark retained inside a vertical list.
+    Mark {
+        /// Mark class.
+        class: u16,
+        /// Encoded mark tokens.
+        value: String,
+    },
 }
 
 impl HItem {

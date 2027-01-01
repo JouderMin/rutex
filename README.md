@@ -72,11 +72,13 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - `\indent` and `\noindent` start paragraphs explicitly. Implicit and explicit indentation take their width at insertion time.
 - Knuth–Plass line breaking with four fitness classes, demerits, hyphen penalties, emergency stretch, forced breaks, per-line `\parshape`/hanging shapes, and `\looseness` retries.
 - TFM-relative `em`/`ex` units, ordered `\baselineskip`/`\topskip`/`\splittopskip`, `\leftskip`, `\rightskip`, `\parfillskip`, and space-factor-aware `\spaceskip`/`\xspaceskip`.
-- Knuth–Liang hyphenation from runtime `\patterns`, run-global `\hyphenation` exceptions, `\lefthyphenmin`, `\righthyphenmin`, and manual `\-`.
+- Knuth–Liang hyphenation from per-language `\patterns` and `\hyphenation` dictionaries selected by `\language`/`\setlanguage`, with `\lefthyphenmin`, `\righthyphenmin`, manual `\-`, and per-font `\hyphenchar`.
 - Ordered glue including `fil`, `fill`, and `filll`; `\hskip`, `\vskip`, `\hfil`, `\hfill`, `\hfilneg`, `\hss`, `\vfil`, `\vfill`, `\vfilneg`, `\vss`, and `\penalty`.
 - Explicit `\hbox`, `\vbox`, `\vtop`, and math `\vcenter`; horizontal/vertical rules, `\kern`, raise/lower, moveleft/moveright, forced page breaks, and A4 pagination.
-- Incremental `\output` execution: forced page breaks hand box 255, `\outputpenalty`, and page marks to the output routine during expansion, so global assignments affect the next page. Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
-- Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` using vertical penalty/glue breakpoints, depth limits, and remainder top-skip.
+- Incremental `\output` execution: forced and natural page breaks hand box 255, `\outputpenalty`, insert boxes, `\insertpenalties`, and page marks to the output routine during expansion. `\deadcycles`/`\maxdeadcycles` fall back to shipping box 255, and Plain's `\plainoutput`, `\headline`, and `\footline` participate in this path.
+- Fully materialized box registers: `\setbox`, `\box`, `\copy`, `\unvbox`, `\unhbox`, `\unvcopy`, `\unhcopy`, `\lastbox`, `\wd`/`\ht`/`\dp` writes, `\boxmaxdepth`, and `\vsplit` using vertical penalty/glue breakpoints, depth limits, remainder top-skip, and split marks.
+- Page inserts: `\insert` captures material by class, splits oversized material at its height limit, carries the remainder across pages with floating penalties, and exposes each page's material in its register before the output routine runs.
+- Page placement parameters: `\maxdepth`, `\hoffset`, and `\voffset` affect published pages and XDV placement.
 - Live paragraph and page state: `\prevgraf`, `\badness`, `\prevdepth`, `\pagegoal`, `\pagetotal`, `\pagedepth`, and page stretch/shrink queries.
 - Node operations and extraction: `\lastskip`, `\lastkern`, `\lastpenalty`, `\lastnodetype`, `\unskip`, `\unkern`, `\unpenalty`, `\vadjust`, and horizontal/vertical `\leaders`, `\cleaders`, and `\xleaders`.
 - Parallel paragraph breaking for larger documents, deferred hyphenation, cached shaping, reusable workspaces, and a `mimalloc` CLI allocator.
@@ -87,6 +89,7 @@ The engine deliberately starts in TeX82 INITEX state. Documents or formats decla
 - Handwritten Type 1 PFB parsing with FontName, FontBBox, ItalicAngle, built-in encoding, and segment validation.
 - Logical names such as `cmr10` resolve in-process through `--font-dir`, `RUTEX_FONT_PATH`, environment configuration, `texmf.cnf`, and TeX Live database discovery. No external lookup executable is launched.
 - `\font\name=family` and `at`/`scaled` sizing, ligature/kern shaping, TFM interword glue, and deterministic XDV with cached glyph movement and exact page-size specials.
+- Character and font primitives: `\char`, `\accent`, `\fontname`, `\nullfont`, `\hyphenchar`, and writable/readable `\fontdimen` overrides scoped to each font size.
 - `xdvipdfmx` embeds and subsets Type 1 fonts, emits Unicode maps for extraction/search, and compresses PDF streams.
 
 ### Mathematics
@@ -110,7 +113,7 @@ Hello, plain world!
 
 `\bye` expands to `\par\vfill\supereject\end`. The page builder fills the final page, seeds box 255, executes `\plainoutput`, and ships the headline, page body, and footline. `\eject`, custom `\headline` and `\footline` definitions, and custom `\output` routines work through the same path.
 
-The page builder emits pages at forced breaks and preserves the remainder. `\insert` captures material into its insert box register; full floating-insert splitting and split marks remain under development.
+The page builder emits pages at forced and natural breaks, preserves the remainder, carries split insert material across pages, and reports split marks. Edge cases in insert ratios and every page-builder diagnostic threshold remain partial.
 
 ## Hyphenation and Looseness
 
@@ -161,7 +164,7 @@ Display math centers a block on `\hsize`, supports `\eqno`/`\leqno`, and uses as
 
 `crates/rutex-primitives` records the 551 named primitives registered by an INITEX pdfTeX 1.40.29 baseline: 322 TeX82, 70 eTeX, and 159 pdfTeX extensions. Plain TeX and LaTeX macros are excluded.
 
-Current coverage is 165 `Supported`, 127 `Partial`, 8 `Internal`, and 251 `Missing`.
+Current coverage is 184 `Supported`, 117 `Partial`, 6 `Internal`, and 244 `Missing`.
 
 ```rust
 use rutex_primitives::{Coverage, lookup, summary};
@@ -171,7 +174,7 @@ assert_eq!(lookup("\\pdfoutput").unwrap().origin.to_string(), "pdfTeX");
 println!("{:?}", summary());
 ```
 
-Alignment environments, full insert-page semantics, split marks, remaining math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
+Alignment environments, the remaining insert ratio/diagnostic edges, math noads, Unicode math shaping, OpenType fonts, and additional TeX82/eTeX primitives remain future work.
 
 ## Development
 

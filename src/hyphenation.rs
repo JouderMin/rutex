@@ -41,14 +41,19 @@ fn next_generation() -> u64 {
 }
 
 /// Pattern and exception state used while building paragraphs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Hyphenator {
+    dictionaries: HashMap<i32, Dictionary>,
+}
+
+#[derive(Debug, Clone)]
+struct Dictionary {
     patterns: HyphenationPatterns,
     exceptions: Arc<HashMap<String, Vec<usize>>>,
 }
 
-impl Default for Hyphenator {
-    fn default() -> Self {
+impl Dictionary {
+    fn new() -> Self {
         Self {
             patterns: HyphenationPatterns::empty(),
             exceptions: Arc::new(HashMap::new()),
@@ -62,27 +67,72 @@ impl Hyphenator {
     }
 
     /// Adds patterns to the active dictionary.
+    #[cfg(test)]
     pub(crate) fn add_patterns<I, S>(&mut self, patterns: I) -> Result<(), String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let trie = Arc::make_mut(&mut self.patterns.trie);
+        self.add_patterns_for_language(0, patterns)
+    }
+
+    /// Adds patterns to one language dictionary.
+    pub(crate) fn add_patterns_for_language<I, S>(
+        &mut self,
+        language: i32,
+        patterns: I,
+    ) -> Result<(), String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let dictionary = self
+            .dictionaries
+            .entry(language)
+            .or_insert_with(Dictionary::new);
+        let trie = Arc::make_mut(&mut dictionary.patterns.trie);
         for pattern in patterns {
             insert_pattern(trie, pattern.as_ref())?;
         }
-        self.patterns.generation = next_generation();
+        dictionary.patterns.generation = next_generation();
         Ok(())
     }
 
     /// Installs a lower-case exception. Positions are counts of letters
     /// before each permissible break; an empty list forbids all breaks.
+    #[cfg(test)]
     pub(crate) fn set_exception(&mut self, word: String, points: Vec<usize>) {
-        Arc::make_mut(&mut self.exceptions).insert(word, points);
+        self.set_exception_for_language(0, word, points);
     }
 
-    pub(crate) fn snapshot(&self) -> (HyphenationPatterns, Arc<HashMap<String, Vec<usize>>>) {
-        (self.patterns.clone(), Arc::clone(&self.exceptions))
+    /// Installs an exception in one language dictionary.
+    pub(crate) fn set_exception_for_language(
+        &mut self,
+        language: i32,
+        word: String,
+        points: Vec<usize>,
+    ) {
+        let dictionary = self
+            .dictionaries
+            .entry(language)
+            .or_insert_with(Dictionary::new);
+        Arc::make_mut(&mut dictionary.exceptions).insert(word, points);
+    }
+
+    /// Returns a cheap snapshot of one language dictionary.
+    pub(crate) fn snapshot_for_language(
+        &self,
+        language: i32,
+    ) -> (HyphenationPatterns, Arc<HashMap<String, Vec<usize>>>) {
+        self.dictionaries.get(&language).map_or_else(
+            || (HyphenationPatterns::empty(), Arc::new(HashMap::new())),
+            |dictionary| {
+                (
+                    dictionary.patterns.clone(),
+                    Arc::clone(&dictionary.exceptions),
+                )
+            },
+        )
     }
 
     /// Returns byte offsets after which a run of font codes may be broken.
@@ -93,13 +143,8 @@ impl Hyphenator {
         left_min: usize,
         right_min: usize,
     ) -> Vec<usize> {
-        break_positions_with_dictionary(
-            codes,
-            left_min,
-            right_min,
-            &self.patterns,
-            &self.exceptions,
-        )
+        let (patterns, exceptions) = self.snapshot_for_language(0);
+        break_positions_with_dictionary(codes, left_min, right_min, &patterns, &exceptions)
     }
 
     #[cfg(test)]

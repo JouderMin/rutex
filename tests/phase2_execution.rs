@@ -371,8 +371,10 @@ fn insert_captures_vertical_material_into_its_box_register() {
     let document = typeset(
         r"\catcode123=1 \catcode125=2 \hsize=100pt \vsize=100pt
 \baselineskip=12pt \parfillskip=0pt plus 1fil \font\body=cmr10 \body
+\dimen254=100pt \skip254=0pt \count254=1000
 \insert254{Inserted material}
-\ifvoid254 \message{void}\else\message{inserted}\fi\end",
+\output={\ifvoid254 \message{void}\else\message{inserted}\fi\shipout\box255}
+A\par\vfil\penalty-10000 \end",
         &RenderOptions::default(),
     )
     .unwrap();

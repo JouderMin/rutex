@@ -47,6 +47,66 @@ pub struct Token {
     pub(crate) protected: bool,
 }
 
+/// Encodes a token list into a reversible payload for core mark nodes.
+#[doc(hidden)]
+pub fn encode_tokens(tokens: &[Token]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            let (kind, payload) = match &token.kind {
+                TokenKind::Character(character) => (0_u8, u32::from(*character).to_string()),
+                TokenKind::Space => (1, String::new()),
+                TokenKind::Paragraph => (2, String::new()),
+                TokenKind::MathShift => (3, String::new()),
+                TokenKind::Superscript => (4, String::new()),
+                TokenKind::Subscript => (5, String::new()),
+                TokenKind::ControlWord(name) => (6, name.clone()),
+                TokenKind::ControlSymbol(symbol) => (7, u32::from(*symbol).to_string()),
+                TokenKind::BeginGroup => (8, String::new()),
+                TokenKind::EndGroup => (9, String::new()),
+            };
+            format!("{}:{}:{}", token.catcode, kind, payload)
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// Decodes a token-list payload previously created by [`encode_tokens`].
+#[doc(hidden)]
+pub fn decode_tokens(encoded: &str) -> Vec<Token> {
+    if encoded.is_empty() {
+        return Vec::new();
+    }
+    encoded
+        .split('|')
+        .filter_map(|entry| {
+            let mut parts = entry.splitn(3, ':');
+            let catcode = parts.next()?.parse::<u8>().ok()?;
+            let kind = parts.next()?.parse::<u8>().ok()?;
+            let payload = parts.next().unwrap_or_default();
+            let kind = match kind {
+                0 => TokenKind::Character(char::from_u32(payload.parse().ok()?)?),
+                1 => TokenKind::Space,
+                2 => TokenKind::Paragraph,
+                3 => TokenKind::MathShift,
+                4 => TokenKind::Superscript,
+                5 => TokenKind::Subscript,
+                6 => TokenKind::ControlWord(payload.to_owned()),
+                7 => TokenKind::ControlSymbol(char::from_u32(payload.parse().ok()?)?),
+                8 => TokenKind::BeginGroup,
+                9 => TokenKind::EndGroup,
+                _ => return None,
+            };
+            Some(Token {
+                kind,
+                position: Position::default(),
+                catcode,
+                protected: false,
+            })
+        })
+        .collect()
+}
+
 impl Token {
     /// Returns the category code this token had when it was read.
     pub fn catcode(&self) -> u8 {

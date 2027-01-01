@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use crate::boxes::{Glue, Scaled};
+#[cfg(test)]
+use crate::boxes::Glue;
+use crate::boxes::Scaled;
 
 use super::{ExtensibleRecipe, FontError, GlyphMetrics, ShapedGlyph, ShapedItem};
 
@@ -288,6 +290,7 @@ impl TfmFont {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn interword_glue(&self, size: Scaled) -> Glue {
         self.space_glue(size, 1000)
     }
@@ -301,6 +304,7 @@ impl TfmFont {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn space_glue(&self, size: Scaled, space_factor: i32) -> Glue {
         let factor = i64::from(space_factor.max(1));
         let scale = |value| {
@@ -425,6 +429,7 @@ fn scale_metric(value: Scaled, design_size: Scaled, requested_size: Scaled) -> S
     Scaled::from_sp(round_divide(numerator, i128::from(design_size.raw())) as i64)
 }
 
+#[cfg(test)]
 fn scale_rational(value: Scaled, numerator: i64, denominator: i64) -> Scaled {
     let result = i128::from(value.raw()) * i128::from(numerator);
     Scaled::from_sp(round_divide(result, i128::from(denominator)) as i64)

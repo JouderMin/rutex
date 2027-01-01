@@ -4,7 +4,7 @@
 
 `rutex` is a Rust 2024 workspace. The root crate in `src/` owns layout, line breaking, boxes, XDV adaptation, and the CLI. `crates/` separates core types, font discovery, macro expansion, math, XDV serialization, and the primitive matrix. `tests/` holds integration tests plus Plain TeX and hyphenation fixtures; `examples/` holds runnable samples.
 
-Expansion streams semantics into `LayoutAccumulator`; shared captures and query providers return materialized box metrics and live paragraph/page state to macro expansion. Materialized box registers, node extraction, leaders, motion, `\vadjust`, and `\vsplit` bridge expansion and layout. Installed `\output` routines run when forced page breaks become ready, use box 255, and ship captured boxes. `src/xdv.rs` writes XDV; `src/main.rs` runs `xdvipdfmx` by default.
+Expansion streams semantics into `LayoutAccumulator`; shared captures and query providers return materialized box metrics and live paragraph/page state to macro expansion. Materialized box registers, node extraction, leaders, motion, `\vadjust`, `\vsplit` marks, and classed page inserts bridge expansion and layout. Installed `\output` routines run when forced or natural page breaks become ready, receive box 255 and insert registers, and ship captured boxes. `src/xdv.rs` writes XDV; `src/main.rs` runs `xdvipdfmx` by default.
 
 Never commit `target/`, TeX outputs, probe artifacts, or generated example PDFs/XDV; `.gitignore` covers them.
 
@@ -36,4 +36,4 @@ Use concise, imperative commit subjects such as `Add custom output routine execu
 
 ## Configuration & Licensing
 
-The engine starts in INITEX state: documents and formats supply catcodes, layout parameters, fonts, math symbols, and output routines. Fonts resolve through `--font-dir`, `RUTEX_FONT_PATH`, and the in-process font database; no font binaries are bundled. Keep dimensions in scaled points through XDV. The repository uses [MITNC-1.1](https://github.com/the-shop/mitnc), a source-available license; `NC` means No Capture, not NonCommercial. Preserve `LICENSE`, its notices, and all upstream notices. Do not add incompatible code or assets; see `LICENSE` for Excluded Parties and conditions.
+The engine starts in INITEX state: documents and formats supply catcodes, layout parameters, fonts, math symbols, and output routines. Fonts resolve through `--font-dir`, `RUTEX_FONT_PATH`, and the in-process font database; no font binaries are bundled. Fontdimen overrides are keyed by font face and requested size; hyphenation patterns and exceptions are isolated by language. Keep dimensions in scaled points through XDV. The repository uses [MITNC-1.1](https://github.com/the-shop/mitnc), a source-available license; `NC` means No Capture, not NonCommercial. Preserve `LICENSE`, its notices, and all upstream notices. Do not add incompatible code or assets; see `LICENSE` for Excluded Parties and conditions.

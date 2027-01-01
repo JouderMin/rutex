@@ -53,7 +53,7 @@ const AFTER_HELP: &str = r#"Supported commands: \def, \gdef, \edef, \xdef, \long
                     \ifdefined, \ifcsname, \ifx, \if, \ifcat, \ifnum, \ifdim,
                     \ifodd, \ifcase, \ifhmode, \ifvmode, \ifmmode, \ifinner,
                     \unless, \else, \or, \fi, \font, \par, \newline, \-, \/,
-                    \hyphenation, \relax, \bye, \end
+                    \hyphenation, \setlanguage, \relax, \bye, \end
 Register commands: \count, \dimen, \skip, \toks, \countdef, \dimendef,
                    \skipdef, \toksdef, \advance, \multiply, \divide,
                    \afterassignment, \aftergroup, \the, \showthe,
@@ -74,6 +74,7 @@ Layout assignments: \hsize, \parindent, \baselineskip, \parskip, \vsize,
                     \topskip, \lineskip, \lineskiplimit,
                     \leftskip, \rightskip, \parfillskip, \spaceskip, \xspaceskip,
                     \hangindent, \hangafter, \parshape,
+                    \maxdepth, \hoffset, \voffset,
                     \scriptspace, \nulldelimiterspace, \delimitershortfall, \delimiterfactor,
                     \lefthyphenmin, \righthyphenmin, \language, \looseness
 Line breaking: \pretolerance, \tolerance, \emergencystretch,
@@ -83,6 +84,7 @@ Page state: \prevgraf, \badness, \prevdepth, \pagegoal, \pagetotal, \pagedepth,
             \pageshrink, \pagestretch, \pagefilstretch, \pagefillstretch, \pagefilllstretch,
             \mark, \topmark, \firstmark, \botmark
 Fonts: declare and select explicitly with \font\name=family [at size | scaled factor];
+       \char, \accent, \fontname, \nullfont, \hyphenchar, \fontdimen,
        \rm, \bf, and \it are document or format macros, not core built-ins
 The engine starts in TeX82 INITEX state: formats or documents define catcodes, parameters, fonts, math symbols, \sqrt, accents, and \rm/\bf/\it.
 Math: $...$ and $$...$$ (mathchar/mathchardef, mathchoice, scripts, limits, fractions, marks, groups)

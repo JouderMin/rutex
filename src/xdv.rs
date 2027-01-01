@@ -65,22 +65,24 @@ impl<'a> FontTable<'a> {
 
 fn xdv_page(page: &Page, fonts: &mut FontTable<'_>) -> Result<rutex_xdv::Page, Error> {
     let mut items = Vec::new();
+    let left = MARGIN + page.hoffset;
+    let top = page.height - MARGIN - page.voffset;
     let _ = collect_vbox_items(
         &mut items,
         fonts,
         &page.content.items,
-        MARGIN,
-        page.height - MARGIN,
+        left,
+        top,
         page.height,
     )?;
     if let Some(folio) = &page.folio {
-        let centered = MARGIN + Scaled::from_sp((page.content.width - folio.width).raw() / 2);
+        let centered = left + Scaled::from_sp((page.content.width - folio.width).raw() / 2);
         collect_hbox(
             &mut items,
             fonts,
             folio,
             centered,
-            page.folio_baseline,
+            page.folio_baseline - page.voffset,
             page.height,
         )?;
     }
@@ -340,7 +342,7 @@ fn collect_vbox_items(
                 collect_vleader(items, fonts, boxed, *glue, *kind, x, top, page_height)?;
                 top = top - glue.width;
             }
-            VItem::Penalty(_) => {}
+            VItem::Penalty(_) | VItem::Mark { .. } => {}
         }
     }
     Ok(top)

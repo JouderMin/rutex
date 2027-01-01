@@ -11,7 +11,7 @@ mod type1;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rutex_fontdb::FontSearcher;
 
@@ -125,6 +125,7 @@ pub struct FontFace {
     pub(crate) type1_path: PathBuf,
     pub(crate) tfm: TfmFont,
     pub(crate) type1: Type1Font,
+    pub(crate) fontdimen_overrides: Arc<RwLock<HashMap<(i64, u8), Scaled>>>,
 }
 
 impl FontFace {
@@ -182,7 +183,24 @@ impl FontFace {
 
     /// Returns one-based TFM `fontdimen` metadata scaled to `size`.
     pub fn fontdimen(&self, index: u8, size: Scaled) -> Option<Scaled> {
+        if let Some(value) = self
+            .fontdimen_overrides
+            .read()
+            .expect("fontdimen override lock is not poisoned")
+            .get(&(size.raw(), index))
+            .copied()
+        {
+            return Some(value);
+        }
         self.tfm.fontdimen(index, size)
+    }
+
+    /// Overrides one fontdimen value for this face at a requested size.
+    pub fn set_fontdimen(&self, index: u8, size: Scaled, value: Scaled) {
+        self.fontdimen_overrides
+            .write()
+            .expect("fontdimen override lock is not poisoned")
+            .insert((size.raw(), index), value);
     }
 
     /// Returns the TFM kerning value between two character codes at `size`.
@@ -220,12 +238,25 @@ impl FontFace {
 
     /// Returns interword glue at the requested size from TFM fontdimens 2-4.
     pub fn interword_glue(&self, size: Scaled) -> Glue {
-        self.tfm.interword_glue(size)
+        self.space_glue(size, 1000)
     }
 
     /// Returns interword glue adjusted for a TeX space factor.
     pub fn space_glue(&self, size: Scaled, space_factor: i32) -> Glue {
-        self.tfm.space_glue(size, space_factor)
+        let factor = i64::from(space_factor.max(1));
+        let space = self.fontdimen(2, size).unwrap_or(Scaled::ZERO);
+        let stretch = self.fontdimen(3, size).unwrap_or(Scaled::ZERO);
+        let shrink = self.fontdimen(4, size).unwrap_or(Scaled::ZERO);
+        let extra = if space_factor >= 2000 {
+            self.fontdimen(7, size).unwrap_or(Scaled::ZERO)
+        } else {
+            Scaled::ZERO
+        };
+        Glue::new(
+            space + extra,
+            scale_rational(stretch, factor, 1000),
+            scale_rational(shrink, 1000, factor),
+        )
     }
 }
 
@@ -236,6 +267,9 @@ pub struct FontCatalog {
     faces: Vec<Arc<FontFace>>,
     by_name: HashMap<String, FontId>,
     skew_chars: HashMap<String, Option<u8>>,
+    default_skew_char: Option<u8>,
+    hyphen_chars: HashMap<String, Option<u8>>,
+    default_hyphen_char: Option<u8>,
 }
 
 impl FontCatalog {
@@ -246,6 +280,9 @@ impl FontCatalog {
             faces: Vec::new(),
             by_name: HashMap::new(),
             skew_chars: HashMap::new(),
+            default_skew_char: Some(0),
+            hyphen_chars: HashMap::new(),
+            default_hyphen_char: Some(b'-'),
         }
     }
 
@@ -284,6 +321,7 @@ impl FontCatalog {
             type1_path: pfb_path,
             tfm,
             type1,
+            fontdimen_overrides: Arc::new(RwLock::new(HashMap::new())),
         });
         self.faces.push(Arc::clone(&face));
         self.by_name.insert(logical_name.to_owned(), id);
@@ -319,7 +357,7 @@ impl FontCatalog {
     /// skew correction and is represented by `None`.
     pub fn skew_char(&self, logical_name: &str) -> Option<u8> {
         match self.skew_chars.get(logical_name) {
-            None => Some(0),
+            None => self.default_skew_char,
             Some(value) => *value,
         }
     }
@@ -328,6 +366,42 @@ impl FontCatalog {
     pub fn set_skew_char(&mut self, logical_name: &str, value: Option<u8>) {
         self.skew_chars.insert(logical_name.to_owned(), value);
     }
+
+    /// Sets the default skew character for fonts without an override.
+    pub fn set_default_skew_char(&mut self, value: Option<u8>) {
+        self.default_skew_char = value;
+    }
+
+    /// Returns the hyphenation character for a logical font.
+    pub fn hyphen_char(&self, logical_name: &str) -> Option<u8> {
+        match self.hyphen_chars.get(logical_name) {
+            None => self.default_hyphen_char,
+            Some(value) => *value,
+        }
+    }
+
+    /// Sets the default hyphenation character for fonts without an override.
+    pub fn set_default_hyphen_char(&mut self, value: Option<u8>) {
+        self.default_hyphen_char = value;
+    }
+
+    /// Assigns a hyphenation character for a logical font; `None` disables it.
+    pub fn set_hyphen_char(&mut self, logical_name: &str, value: Option<u8>) {
+        self.hyphen_chars.insert(logical_name.to_owned(), value);
+    }
+}
+
+fn scale_rational(value: Scaled, numerator: i64, denominator: i64) -> Scaled {
+    let numerator = i128::from(value.raw()) * i128::from(numerator);
+    let denominator = i128::from(denominator);
+    let negative = numerator < 0;
+    let rounded =
+        (numerator.unsigned_abs() + denominator.unsigned_abs() / 2) / denominator.unsigned_abs();
+    Scaled::from_sp(if negative {
+        -(rounded as i64)
+    } else {
+        rounded as i64
+    })
 }
 
 fn validate_logical_name(name: &str) -> Result<(), FontError> {

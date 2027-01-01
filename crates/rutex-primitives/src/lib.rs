@@ -307,9 +307,9 @@ mod tests {
         assert_eq!(lookup("pdfoutput").unwrap().coverage, Coverage::Internal);
         let summary = summary();
         assert_eq!(summary.total, 551);
-        assert_eq!(summary.supported, 165);
-        assert_eq!(summary.partial, 127);
-        assert_eq!(summary.internal, 8);
-        assert_eq!(summary.missing, 251);
+        assert_eq!(summary.supported, 184);
+        assert_eq!(summary.partial, 117);
+        assert_eq!(summary.internal, 6);
+        assert_eq!(summary.missing, 244);
     }
 }

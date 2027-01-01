@@ -510,6 +510,16 @@ pub trait LayoutQueryProvider {
         Ok(None)
     }
 
+    /// Removes insert-class boxes associated with the page just taken.
+    fn take_ready_inserts(&self) -> std::result::Result<Vec<(u8, BoxNode)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Returns insert penalties associated with the page just taken.
+    fn ready_insert_penalties(&self) -> std::result::Result<i32, String> {
+        Ok(0)
+    }
+
     /// Returns a page or split mark token list by its TeX name.
     fn tokens(&self, name: &str) -> std::result::Result<Option<Vec<Token>>, String> {
         let _ = name;
@@ -584,6 +594,25 @@ pub struct FontEvent {
     pub position: Position,
 }
 
+/// Captured material and page-builder parameters for one `\insert` class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertSpec {
+    /// Insert class number.
+    pub class: u8,
+    /// Count-register magnification factor for reserving page height.
+    pub count: i32,
+    /// Dimen-register maximum height allowed on one page.
+    pub height: Scaled,
+    /// Skip-register separation associated with the class.
+    pub skip: OrderedGlue,
+    /// Current baseline-skip glue used when stacking inserts of one class.
+    pub baseline_skip: OrderedGlue,
+    /// Floating penalty applied when an insert is carried over.
+    pub floating_penalty: i32,
+    /// Whether inserts should be held pending instead of being placed immediately.
+    pub holding_inserts: bool,
+}
+
 /// A math list and snapshot of the math settings active at its opening.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MathEvent {
@@ -608,9 +637,20 @@ pub struct SkewCharEvent {
     pub value: Option<u8>,
 }
 
+/// An assignment to a logical font's hyphenation character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyphenCharEvent {
+    /// Logical font name such as cmr10.
+    pub font: String,
+    /// Hyphenation code, or `None` for -1.
+    pub value: Option<u8>,
+}
+
 /// An exception added to the active hyphenation dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HyphenationExceptionEvent {
+    /// Language dictionary receiving the exception.
+    pub language: i32,
     /// Lower-case letters of the exception word.
     pub word: String,
     /// Letter counts after which a break is permitted.
@@ -620,6 +660,8 @@ pub struct HyphenationExceptionEvent {
 /// Hyphenation patterns added by a `\patterns` declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HyphenationPatternsEvent {
+    /// Language dictionary receiving the patterns.
+    pub language: i32,
     /// Lower-case Knuth-Liang patterns, including digit weights.
     pub patterns: Vec<String>,
 }
@@ -771,6 +813,15 @@ pub enum Event {
     ///
     /// The position records where the font binding was declared for diagnostics.
     Font(Box<FontEvent>),
+    /// An accented character built from one accent code and base code.
+    Accent {
+        /// Accent glyph code in the current font.
+        accent: u8,
+        /// Base character code in the current font.
+        character: u8,
+        /// Source position of the accent primitive.
+        position: Position,
+    },
     /// An inline or display math list collected between dollar signs.
     Math(Box<MathEvent>),
     /// Starts a horizontal or vertical box list.
@@ -787,6 +838,8 @@ pub enum Event {
         global: bool,
         /// Whether to append to the existing register contents instead of replacing them.
         append: bool,
+        /// Insert metadata when this capture came from `\insert`.
+        insert: Option<Box<InsertSpec>>,
         /// Whether to return the captured box without appending it to a list.
         detached: bool,
     },
@@ -935,6 +988,8 @@ pub enum Event {
     },
     /// Sets the first-line indentation of subsequent paragraphs.
     SetParIndent(Scaled),
+    /// Reports whether a nonempty `\output` token list is installed.
+    SetOutputRoutine(bool),
     /// Sets the baseline distance between lines of subsequent paragraphs.
     SetBaselineSkip(Scaled),
     /// Sets baseline glue with explicit infinite orders.
@@ -977,6 +1032,22 @@ pub enum Event {
     SetBoxMaxDepth(Scaled),
     /// Sets the maximum depth retained by a split-off first box.
     SetSplitMaxDepth(Scaled),
+    /// Sets the maximum depth retained by a page box.
+    SetMaxDepth(Scaled),
+    /// Sets the tolerance for reporting underfull horizontal boxes.
+    SetHBadness(i32),
+    /// Sets the tolerance for reporting underfull vertical boxes.
+    SetVBadness(i32),
+    /// Sets the horizontal overfull tolerance.
+    SetHFuzz(Scaled),
+    /// Sets the vertical overfull tolerance.
+    SetVFuzz(Scaled),
+    /// Sets the rule width used to mark overfull boxes.
+    SetOverfullRule(Scaled),
+    /// Sets the horizontal page offset used when shipping.
+    SetHOffset(Scaled),
+    /// Sets the vertical page offset used when shipping.
+    SetVOffset(Scaled),
     /// Sets the baseline depth observed by the next vertical list item.
     SetPrevdepth(Scaled),
     /// Sets the space used for null math delimiters and fractions.
@@ -1013,6 +1084,21 @@ pub enum Event {
     SetDisplayWidowPenalty(i32),
     /// Assigns or clears the skew character of a logical font.
     SetSkewChar(Box<SkewCharEvent>),
+    /// Assigns or clears the hyphenation character of a logical font.
+    SetHyphenChar(Box<HyphenCharEvent>),
+    /// Sets the default hyphenation character used by newly used fonts.
+    SetDefaultHyphenChar(Option<u8>),
+    /// Sets the default skew character used by fonts without an override.
+    SetDefaultSkewChar(Option<u8>),
+    /// Overrides one fontdimen value for a specific font instance.
+    SetFontDimen {
+        /// Font instance whose parameter changes.
+        spec: Box<FontSpec>,
+        /// One-based fontdimen index.
+        index: u8,
+        /// Replacement dimension in scaled points.
+        value: Scaled,
+    },
     /// Sets the line penalty used by subsequent line-breaking decisions.
     SetLinePenalty(i64),
     /// Sets the penalty for breaking at a discretionary node.
@@ -1344,6 +1430,7 @@ struct GroupFrame {
     par_skip_glue: OrderedGlue,
     display_glues: [OrderedGlue; 4],
     parshape: Option<Vec<(Scaled, Scaled)>>,
+    language: i32,
     aftergroup: Vec<Token>,
 }
 
@@ -1355,6 +1442,7 @@ impl GroupFrame {
         display_glues: [OrderedGlue; 4],
         current_font: Option<FontSpec>,
         parshape: Vec<(Scaled, Scaled)>,
+        language: i32,
     ) -> Self {
         Self {
             bindings: Vec::new(),
@@ -1371,12 +1459,13 @@ impl GroupFrame {
             par_skip_glue,
             display_glues,
             parshape: Some(parshape),
+            language,
             aftergroup: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AssignmentTarget {
     Count(u8),
     Dimen(u8),
@@ -1386,6 +1475,7 @@ enum AssignmentTarget {
     Parameter(Parameter),
     Extra(ExtraParameter),
     BoxDimension { index: u8, field: BoxDimensionField },
+    FontDimen { spec: FontSpec, index: u8 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1422,6 +1512,9 @@ struct ExpansionState {
     display_glues: [OrderedGlue; 4],
     parshape: Vec<(Scaled, Scaled)>,
     skew_chars: HashMap<String, Option<u8>>,
+    hyphen_chars: HashMap<String, Option<u8>>,
+    font_dimens: HashMap<String, HashMap<u8, Scaled>>,
+    language: i32,
     condition_stack: Vec<BranchState>,
     definition_depth: usize,
     current_mode: Mode,
@@ -1504,6 +1597,9 @@ impl ExpansionState {
             ],
             parshape: Vec::new(),
             skew_chars: HashMap::new(),
+            hyphen_chars: HashMap::new(),
+            font_dimens: HashMap::new(),
+            language: 0,
             condition_stack: Vec::new(),
             definition_depth: 0,
             current_mode: Mode::Vertical,
@@ -1595,6 +1691,12 @@ impl ExpansionState {
             else {
                 break;
             };
+            let inserts = provider
+                .take_ready_inserts()
+                .map_err(|message| Error::at(message, Position::default()))?;
+            let insert_penalties = provider
+                .ready_insert_penalties()
+                .map_err(|message| Error::at(message, Position::default()))?;
             let tokens = self.token_parameters[TokenParameter::Output as usize]
                 .clone()
                 .unwrap_or_default();
@@ -1602,17 +1704,59 @@ impl ExpansionState {
                 continue;
             }
             self.boxes[255] = Some(StoredBox::from_node(node.clone()));
+            for (class, insert) in &inserts {
+                self.boxes[usize::from(*class)] = Some(StoredBox::from_node(insert.clone()));
+            }
             if let Some(index) = extra_integer_index("outputpenalty") {
                 self.extra_integers[index] = penalty;
             }
+            if let Some(index) = extra_integer_index("insertpenalties") {
+                self.extra_integers[index] = insert_penalties;
+            }
+            let dead_index = extra_integer_index("deadcycles");
+            let max_dead_index = extra_integer_index("maxdeadcycles");
+            let dead_cycles = dead_index.map_or(0, |index| self.extra_integers[index]);
+            let max_dead_cycles = max_dead_index
+                .map_or(25, |index| self.extra_integers[index])
+                .max(0);
+            let exceeded = dead_cycles >= max_dead_cycles;
             self.in_output_routine = true;
             let result = (|| -> Result<()> {
+                if exceeded {
+                    if let Some(index) = dead_index {
+                        self.extra_integers[index] = 0;
+                    }
+                    sink(Event::SetBoxRegister {
+                        index: 255,
+                        node: Box::new(node),
+                    })?;
+                    sink(Event::BeginShipout)?;
+                    sink(Event::UseBoxRegister {
+                        index: 255,
+                        clear: true,
+                        unbox: false,
+                        global: false,
+                        inline: false,
+                    })?;
+                    sink(Event::EndShipout)?;
+                    self.boxes[255] = None;
+                    return Ok(());
+                }
+                if let Some(index) = dead_index {
+                    self.extra_integers[index] = dead_cycles.saturating_add(1);
+                }
                 sink(Event::BeginGroup)?;
                 self.enter_group();
                 sink(Event::SetBoxRegister {
                     index: 255,
                     node: Box::new(node),
                 })?;
+                for (class, insert) in &inserts {
+                    sink(Event::SetBoxRegister {
+                        index: *class,
+                        node: Box::new(insert.clone()),
+                    })?;
+                }
                 let mut expansions = 0;
                 expand_tokens(
                     false,
@@ -1627,6 +1771,9 @@ impl ExpansionState {
                 Ok(())
             })();
             self.in_output_routine = false;
+            for (class, _) in &inserts {
+                self.boxes[usize::from(*class)] = None;
+            }
             result?;
         }
         Ok(())
@@ -1678,6 +1825,7 @@ impl ExpansionState {
             self.display_glues,
             self.current_font.clone(),
             self.parshape.clone(),
+            self.language,
         ));
     }
 
@@ -1767,6 +1915,7 @@ impl ExpansionState {
         if let Some(parshape) = frame.parshape {
             self.parshape = parshape;
         }
+        self.language = frame.language;
         frame.aftergroup
     }
 }
@@ -1798,6 +1947,7 @@ struct PendingSetBox {
     capture: BoxCapture,
     global: bool,
     append: bool,
+    insert: Option<Box<InsertSpec>>,
     after_assignment: Option<Token>,
 }
 
@@ -2444,22 +2594,29 @@ fn expand_tokens(
                             sink(Event::EndShipout)?;
                         }
                         if let Some(pending) = open.setbox {
-                            let stored = if pending.append {
-                                let appended =
-                                    materialized.unwrap_or_else(|| pending.placeholder.to_node());
-                                let merged = append_vertical_box_nodes(
-                                    state.boxes[usize::from(pending.index)]
-                                        .as_ref()
-                                        .map(StoredBox::to_node),
-                                    appended,
+                            if pending.insert.is_none() {
+                                let stored = if pending.append {
+                                    let appended = materialized
+                                        .unwrap_or_else(|| pending.placeholder.to_node());
+                                    let merged = append_vertical_box_nodes(
+                                        state.boxes[usize::from(pending.index)]
+                                            .as_ref()
+                                            .map(StoredBox::to_node),
+                                        appended,
+                                    );
+                                    StoredBox::from_node(merged)
+                                } else {
+                                    materialized
+                                        .map(StoredBox::from_node)
+                                        .unwrap_or(pending.placeholder)
+                                };
+                                write_box_register(
+                                    state,
+                                    pending.index,
+                                    Some(stored),
+                                    pending.global,
                                 );
-                                StoredBox::from_node(merged)
-                            } else {
-                                materialized
-                                    .map(StoredBox::from_node)
-                                    .unwrap_or(pending.placeholder)
-                            };
-                            write_box_register(state, pending.index, Some(stored), pending.global);
+                            }
                             if let Some(after) = pending.after_assignment {
                                 trailing.push(after);
                             }
@@ -2830,6 +2987,57 @@ fn expand_tokens(
                         parse_skewchar_assignment(&mut input, state, expansions, token.position)?;
                     state.skew_chars.insert(font.clone(), value);
                     sink(Event::SetSkewChar(Box::new(SkewCharEvent { font, value })))?;
+                    complete_assignment(&mut input, &mut after_assignment, token.position)?;
+                    continue;
+                }
+
+                if primitive_name == "hyphenchar" {
+                    let spec = parse_font_operand(
+                        &mut input,
+                        state,
+                        expansions,
+                        "hyphenchar",
+                        token.position,
+                    )?;
+                    skip_assignment_prefix(&mut input);
+                    let value =
+                        scan_integer(&mut input, state, expansions, "hyphenchar", token.position)?;
+                    if !(-1..=255).contains(&value) {
+                        return Err(Error::at(
+                            "hyphenchar must be between -1 and 255",
+                            token.position,
+                        ));
+                    }
+                    let value = (value >= 0).then_some(value as u8);
+                    state.hyphen_chars.insert(spec.name.clone(), value);
+                    sink(Event::SetHyphenChar(Box::new(HyphenCharEvent {
+                        font: spec.name,
+                        value,
+                    })))?;
+                    complete_assignment(&mut input, &mut after_assignment, token.position)?;
+                    continue;
+                }
+
+                if primitive_name == "fontdimen" {
+                    let index =
+                        scan_integer(&mut input, state, expansions, "fontdimen", token.position)?;
+                    let index = u8::try_from(index)
+                        .ok()
+                        .filter(|index| *index >= 1)
+                        .ok_or_else(|| {
+                            Error::at("fontdimen index must be between 1 and 255", token.position)
+                        })?;
+                    let spec = parse_font_operand(
+                        &mut input,
+                        state,
+                        expansions,
+                        "fontdimen",
+                        token.position,
+                    )?;
+                    skip_assignment_prefix(&mut input);
+                    let value =
+                        scan_dimension(&mut input, state, expansions, "fontdimen", token.position)?;
+                    write_fontdimen(state, spec, index, value, token.position, sink)?;
                     complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     continue;
                 }
@@ -3254,6 +3462,7 @@ fn expand_tokens(
                         register: None,
                         global: false,
                         append: false,
+                        insert: None,
                         detached: true,
                     })?;
                     modes.push(match kind {
@@ -3331,7 +3540,12 @@ fn expand_tokens(
                         &primitive_name,
                         token.position,
                     )?;
+                    let output_set =
+                        matches!(parameter, TokenParameter::Output) && !tokens.is_empty();
                     write_token_parameter(state, parameter, tokens, global);
+                    if matches!(parameter, TokenParameter::Output) {
+                        sink(Event::SetOutputRoutine(output_set))?;
+                    }
                     complete_assignment(&mut input, &mut after_assignment, token.position)?;
                     continue;
                 }
@@ -3745,6 +3959,7 @@ fn expand_tokens(
                                     capture: BoxCapture::empty(),
                                     global,
                                     append: false,
+                                    insert: None,
                                     after_assignment: after_assignment.take(),
                                 });
                             }
@@ -3941,7 +4156,10 @@ fn expand_tokens(
                     "patterns" => {
                         let patterns = parse_patterns(&mut input, token.position)?;
                         sink(Event::HyphenationPatterns(Box::new(
-                            HyphenationPatternsEvent { patterns },
+                            HyphenationPatternsEvent {
+                                language: state.language,
+                                patterns,
+                            },
                         )))?;
                     }
                     "input" => {
@@ -3988,6 +4206,9 @@ fn expand_tokens(
                     "shipout" => {
                         if shipout_pending {
                             return Err(Error::at("\\shipout is missing its box", token.position));
+                        }
+                        if let Some(index) = extra_integer_index("deadcycles") {
+                            state.extra_integers[index] = 0;
                         }
                         shipout_pending = true;
                     }
@@ -4146,6 +4367,23 @@ fn expand_tokens(
                     "par" => {
                         finish_horizontal_mode(&mut modes, state, sink)?;
                     }
+                    "setlanguage" => {
+                        let value = scan_integer(
+                            &mut input,
+                            state,
+                            expansions,
+                            "setlanguage",
+                            token.position,
+                        )?;
+                        set_integer_parameter(
+                            state,
+                            Parameter::Language,
+                            value,
+                            global,
+                            sink,
+                            token.position,
+                        )?;
+                    }
                     "hbox" | "vbox" | "vtop" => {
                         let kind = match primitive_name.as_str() {
                             "hbox" => BoxKind::Horizontal,
@@ -4190,6 +4428,8 @@ fn expand_tokens(
                         let register = setbox.as_ref().map(|pending| pending.index);
                         let register_global = setbox.as_ref().is_some_and(|pending| pending.global);
                         let register_append = setbox.as_ref().is_some_and(|pending| pending.append);
+                        let register_insert =
+                            setbox.as_ref().and_then(|pending| pending.insert.clone());
                         group_positions.push((opening.position, false));
                         state.enter_group();
                         state.begin_node_list();
@@ -4207,6 +4447,7 @@ fn expand_tokens(
                             register,
                             global: register_global,
                             append: register_append,
+                            insert: register_insert,
                             detached: false,
                         })?;
                         modes.push(match kind {
@@ -4275,6 +4516,62 @@ fn expand_tokens(
                         state.push_node(LastNode::Kern(value));
                         sink(Event::Kern { value, axis })?;
                     }
+                    "char" => {
+                        let value =
+                            scan_integer(&mut input, state, expansions, "char", token.position)?;
+                        let code = u8::try_from(value).map_err(|_| {
+                            Error::at("char code must be between 0 and 255", token.position)
+                        })?;
+                        let character = char::from(code);
+                        if let Some(math_state) = math.as_mut() {
+                            push_math_character(
+                                math_state,
+                                &state.mathcodes,
+                                character,
+                                token.position,
+                            )?;
+                        } else {
+                            note_character_space_factor(state, character);
+                            state.push_node(LastNode::Glyph);
+                            sink(Event::Character(character))?;
+                        }
+                    }
+                    "accent" => {
+                        if math.is_some() {
+                            return Err(Error::at(
+                                "\\accent is only available in text mode",
+                                token.position,
+                            ));
+                        }
+                        let accent =
+                            scan_integer(&mut input, state, expansions, "accent", token.position)?;
+                        let accent = u8::try_from(accent).map_err(|_| {
+                            Error::at("accent code must be between 0 and 255", token.position)
+                        })?;
+                        skip_scanned_spaces(&mut input, state, expansions, token.position)?;
+                        expand_front(&mut input, state, expansions, token.position)?;
+                        let base = input.pop_front().ok_or_else(|| {
+                            Error::at("\\accent requires a following character", token.position)
+                        })?;
+                        let character = match base.kind {
+                            TokenKind::Character(character) => u8::try_from(character as u32).ok(),
+                            TokenKind::ControlSymbol(symbol) => u8::try_from(symbol as u32).ok(),
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            Error::at(
+                                "\\accent requires an 8-bit character after its accent code",
+                                base.position,
+                            )
+                        })?;
+                        note_character_space_factor(state, char::from(character));
+                        state.push_node(LastNode::Glyph);
+                        sink(Event::Accent {
+                            accent,
+                            character,
+                            position: token.position,
+                        })?;
+                    }
                     "mark" => {
                         let tokens =
                             scan_token_list(&mut input, state, expansions, "mark", token.position)?;
@@ -4300,7 +4597,18 @@ fn expand_tokens(
                             },
                             capture: BoxCapture::empty(),
                             global: false,
-                            append: true,
+                            append: false,
+                            insert: Some(Box::new(InsertSpec {
+                                class: index,
+                                count: state.counts[usize::from(index)],
+                                height: state.dimens[usize::from(index)],
+                                skip: state.skips[usize::from(index)],
+                                baseline_skip: state.baseline_skip_glue,
+                                floating_penalty: extra_integer_index("floatingpenalty")
+                                    .map_or(0, |slot| state.extra_integers[slot]),
+                                holding_inserts: extra_integer_index("holdinginserts")
+                                    .is_some_and(|slot| state.extra_integers[slot] != 0),
+                            })),
                             after_assignment: None,
                         });
                         input.push_front(Token {
@@ -4347,6 +4655,7 @@ fn expand_tokens(
                             register: None,
                             global: false,
                             append: false,
+                            insert: None,
                             detached: true,
                         })?;
                         modes.push(Mode::InternalVertical);
@@ -4502,7 +4811,11 @@ fn expand_tokens(
                             parse_hyphenation_exceptions(&mut input, token.position)?
                         {
                             sink(Event::HyphenationException(Box::new(
-                                HyphenationExceptionEvent { word, points },
+                                HyphenationExceptionEvent {
+                                    language: state.language,
+                                    word,
+                                    points,
+                                },
                             )))?;
                         }
                     }
@@ -5301,6 +5614,7 @@ fn assign_extra_parameter_command(
                     position,
                 )
             })?;
+            validate_extra_integer(command, value, position)?;
             write_extra_integer(state, index, value, global);
             if command == "endlinechar" {
                 input.set_endlinechar(value, global);
@@ -5318,6 +5632,22 @@ fn assign_extra_parameter_command(
             if command == "hangafter" {
                 sink(Event::SetHangAfter(value))?;
             }
+            if command == "hbadness" {
+                sink(Event::SetHBadness(value))?;
+            }
+            if command == "vbadness" {
+                sink(Event::SetVBadness(value))?;
+            }
+            if command == "defaulthyphenchar" {
+                sink(Event::SetDefaultHyphenChar(
+                    (value >= 0).then_some(value as u8),
+                ))?;
+            }
+            if command == "defaultskewchar" {
+                sink(Event::SetDefaultSkewChar(
+                    (value >= 0).then_some(value as u8),
+                ))?;
+            }
         }
         ExtraParameter::Dimen(index) => {
             let command = EXTRA_DIMEN_NAMES[index];
@@ -5331,6 +5661,20 @@ fn assign_extra_parameter_command(
             write_extra_glue(state, index, value, global);
             emit_extra_glue_event(command, value, sink)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_extra_integer(command: &str, value: i32, position: Position) -> Result<()> {
+    if matches!(
+        command,
+        "newlinechar" | "defaulthyphenchar" | "defaultskewchar"
+    ) && !(-1..=255).contains(&value)
+    {
+        return Err(Error::at(
+            format!("{command} must be between -1 and 255"),
+            position,
+        ));
     }
     Ok(())
 }
@@ -5381,6 +5725,12 @@ fn emit_extra_dimen_event(
         "scriptspace" => Event::SetScriptSpace(value),
         "boxmaxdepth" => Event::SetBoxMaxDepth(value),
         "splitmaxdepth" => Event::SetSplitMaxDepth(value),
+        "maxdepth" => Event::SetMaxDepth(value),
+        "hfuzz" => Event::SetHFuzz(value),
+        "vfuzz" => Event::SetVFuzz(value),
+        "overfullrule" => Event::SetOverfullRule(value),
+        "hoffset" => Event::SetHOffset(value),
+        "voffset" => Event::SetVOffset(value),
         "prevdepth" => Event::SetPrevdepth(value),
         "nulldelimiterspace" => Event::SetNullDelimiterSpace(value),
         "delimitershortfall" => Event::SetDelimiterShortfall(value),
@@ -5883,7 +6233,17 @@ fn default_math_codes() -> [u16; 256] {
 }
 
 fn default_bindings() -> HashMap<String, Binding> {
-    HashMap::new()
+    HashMap::from([(
+        "nullfont".to_owned(),
+        Binding::Font {
+            spec: FontSpec {
+                name: "nullfont".to_owned(),
+                at: None,
+                scale: None,
+            },
+            position: Position::default(),
+        },
+    )])
 }
 
 fn is_builtin_name(name: &str) -> bool {
@@ -5894,6 +6254,11 @@ fn is_builtin_name(name: &str) -> bool {
             | "xdef"
             | "edef"
             | "font"
+            | "fontname"
+            | "fontdimen"
+            | "hyphenchar"
+            | "accent"
+            | "char"
             | "skewchar"
             | "fam"
             | "mathchar"
@@ -6031,6 +6396,7 @@ fn is_builtin_name(name: &str) -> bool {
             | "doublehyphendemerits"
             | "finalhyphendemerits"
             | "language"
+            | "setlanguage"
             | "lefthyphenmin"
             | "righthyphenmin"
             | "looseness"
@@ -6162,6 +6528,7 @@ fn is_expandable_builtin(name: &str) -> bool {
             | "botmark"
             | "splitfirstmark"
             | "splitbotmark"
+            | "fontname"
             | "unexpanded"
             | "detokenize"
     )
@@ -6263,6 +6630,10 @@ fn expand_builtin(
         "topmark" | "firstmark" | "botmark" | "splitfirstmark" | "splitbotmark" => Ok(
             Expansion::unprotected(state.query_tokens(name, position)?.unwrap_or_default()),
         ),
+        "fontname" => {
+            let spec = parse_font_operand(input, state, expansions, "fontname", position)?;
+            Ok(Expansion::unprotected(literal_tokens(&spec.name, position)))
+        }
         "unexpanded" => {
             let tokens = read_balanced_tokens(input, position, "unexpanded")?;
             Ok(Expansion::protected(tokens))
@@ -7242,6 +7613,9 @@ fn scan_internal_integer(
                 return Ok(None);
             }
             input.pop_front();
+            if parameter == Parameter::Language {
+                return Ok(Some(i64::from(state.language)));
+            }
             Ok(Some(read_integer_parameter(&state.settings, parameter)))
         }
         _ => Ok(None),
@@ -7699,7 +8073,7 @@ fn set_integer_parameter(
         Parameter::AdjDemerits
         | Parameter::DoubleHyphenDemerits
         | Parameter::FinalHyphenDemerits => (0..=1_000_000_000).contains(&value),
-        Parameter::Language => value == 0,
+        Parameter::Language => (0..=255).contains(&value),
         Parameter::LeftHyphenMin | Parameter::RightHyphenMin => (0..=63).contains(&value),
         Parameter::Looseness => (-1_000_000..=1_000_000).contains(&value),
         _ => unreachable!(),
@@ -7728,9 +8102,7 @@ fn set_integer_parameter(
             Parameter::FinalHyphenDemerits => {
                 "finalhyphendemerits must be between 0 and 1000000000".to_owned()
             }
-            Parameter::Language => format!(
-                "unsupported hyphenation language {value}; only language 0 (US English) is available"
-            ),
+            Parameter::Language => "language must be between 0 and 255".to_owned(),
             Parameter::LeftHyphenMin | Parameter::RightHyphenMin => {
                 format!("{} must be between 0 and 63", parameter_name(parameter))
             }
@@ -7748,6 +8120,15 @@ fn set_integer_parameter(
             position,
         )
     })?;
+    if parameter == Parameter::Language {
+        state.language = stored;
+        if global {
+            for frame in &mut state.groups {
+                frame.language = stored;
+            }
+        }
+        return sink(Event::SetLanguage(stored));
+    }
     store_integer_parameter(&mut state.settings, parameter, stored);
     if global {
         for frame in &mut state.groups {
@@ -7766,7 +8147,7 @@ fn set_integer_parameter(
         Parameter::AdjDemerits => Event::SetAdjDemerits(i64::from(stored)),
         Parameter::DoubleHyphenDemerits => Event::SetDoubleHyphenDemerits(i64::from(stored)),
         Parameter::FinalHyphenDemerits => Event::SetFinalHyphenDemerits(i64::from(stored)),
-        Parameter::Language => Event::SetLanguage(0),
+        Parameter::Language => unreachable!("language is stored on expansion state"),
         Parameter::LeftHyphenMin => Event::SetLeftHyphenMin(stored),
         Parameter::RightHyphenMin => Event::SetRightHyphenMin(stored),
         Parameter::Looseness => Event::SetLooseness(stored),
@@ -8546,6 +8927,100 @@ fn parse_skewchar_assignment(
     Ok((font, (value >= 0).then_some(value as u8)))
 }
 
+fn parse_font_operand(
+    input: &mut TokenInput<'_>,
+    state: &mut ExpansionState,
+    expansions: &mut usize,
+    command: &str,
+    position: Position,
+) -> Result<FontSpec> {
+    skip_scanned_spaces(input, state, expansions, position)?;
+    expand_front(input, state, expansions, position)?;
+    let token = input
+        .pop_front()
+        .ok_or_else(|| Error::at(format!("\\{command} requires a font"), position))?;
+    let TokenKind::ControlWord(alias) = token.kind else {
+        return Err(Error::at(
+            format!("\\{command} requires a font control sequence"),
+            token.position,
+        ));
+    };
+    match effective_binding(&alias, &state.bindings) {
+        Binding::Font { spec, .. } => Ok(spec),
+        Binding::Builtin(target) if target == "font" && alias == "font" => {
+            state.current_font.clone().ok_or_else(|| {
+                Error::at(
+                    format!("\\{command}\\font requires a selected font"),
+                    token.position,
+                )
+            })
+        }
+        _ => Err(Error::at(
+            format!("\\{alias} is not a declared font for \\{command}"),
+            token.position,
+        )),
+    }
+}
+
+fn font_instance_key(spec: &FontSpec) -> String {
+    format!(
+        "{}|{}|{}",
+        spec.name,
+        spec.at.map_or(i64::MIN, Scaled::raw),
+        spec.scale.map_or(i64::MIN, i64::from)
+    )
+}
+
+fn fontdimen_value(
+    state: &ExpansionState,
+    spec: &FontSpec,
+    index: u8,
+    position: Position,
+) -> Result<Scaled> {
+    let key = font_instance_key(spec);
+    if let Some(value) = state
+        .font_dimens
+        .get(&key)
+        .and_then(|values| values.get(&index))
+    {
+        return Ok(*value);
+    }
+    let provider = state
+        .font_metrics
+        .as_ref()
+        .ok_or_else(|| Error::at("\\fontdimen requires access to font metric data", position))?;
+    provider
+        .fontdimen(spec, index)
+        .map_err(|message| Error::at(message, position))?
+        .ok_or_else(|| {
+            Error::at(
+                format!("font '{}' has no fontdimen {index}", spec.name),
+                position,
+            )
+        })
+}
+
+fn write_fontdimen(
+    state: &mut ExpansionState,
+    spec: FontSpec,
+    index: u8,
+    value: Scaled,
+    _position: Position,
+    sink: &mut dyn FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let key = font_instance_key(&spec);
+    state
+        .font_dimens
+        .entry(key)
+        .or_default()
+        .insert(index, value);
+    sink(Event::SetFontDimen {
+        spec: Box::new(spec),
+        index,
+        value,
+    })
+}
+
 fn parse_assignment_target(
     input: &mut TokenInput<'_>,
     state: &mut ExpansionState,
@@ -8580,6 +9055,15 @@ fn parse_assignment_target(
         Binding::Builtin(target) if target == "muskip" => Ok(AssignmentTarget::Muskip(
             scan_register_index(input, state, expansions, "muskip", position)?,
         )),
+        Binding::Builtin(target) if target == "fontdimen" => {
+            let index = scan_integer(input, state, expansions, "fontdimen", position)?;
+            let index = u8::try_from(index)
+                .ok()
+                .filter(|index| *index >= 1)
+                .ok_or_else(|| Error::at("fontdimen index must be between 1 and 255", position))?;
+            let spec = parse_font_operand(input, state, expansions, "fontdimen", position)?;
+            Ok(AssignmentTarget::FontDimen { spec, index })
+        }
         Binding::Builtin(target) if matches!(target.as_str(), "wd" | "ht" | "dp") => {
             let field = match target.as_str() {
                 "wd" => BoxDimensionField::Width,
@@ -8724,6 +9208,20 @@ fn apply_arithmetic(
                 }
             };
             write_box_dimension(state, index, field, Scaled::from_sp(result), global);
+        }
+        AssignmentTarget::FontDimen { spec, index } => {
+            let current = fontdimen_value(state, &spec, index, position)?.raw();
+            let result = match op {
+                ArithmeticOp::Advance => {
+                    let operand = scan_dimension(input, state, expansions, command, position)?;
+                    compute_arithmetic(op, current, operand.raw(), position)?
+                }
+                ArithmeticOp::Multiply | ArithmeticOp::Divide => {
+                    let operand = scan_integer(input, state, expansions, command, position)?;
+                    compute_arithmetic(op, current, operand, position)?
+                }
+            };
+            write_fontdimen(state, spec, index, Scaled::from_sp(result), position, sink)?;
         }
         AssignmentTarget::Skip(index) => {
             let current = state.skips[index as usize];
@@ -8880,7 +9378,11 @@ fn apply_arithmetic(
         }
         AssignmentTarget::Parameter(parameter) => {
             let operand = scan_integer(input, state, expansions, command, position)?;
-            let current = read_integer_parameter(&state.settings, parameter);
+            let current = if parameter == Parameter::Language {
+                i64::from(state.language)
+            } else {
+                read_integer_parameter(&state.settings, parameter)
+            };
             let result = compute_arithmetic(op, current, operand, position)?;
             set_integer_parameter(state, parameter, result, global, sink, position)?;
         }
@@ -8902,6 +9404,7 @@ fn apply_arithmetic(
                     position,
                 )
             })?;
+            validate_extra_integer(command, value, position)?;
             write_extra_integer(state, index, value, global);
             if command == "endlinechar" {
                 input.set_endlinechar(value, global);
@@ -8918,6 +9421,22 @@ fn apply_arithmetic(
             }
             if command == "hangafter" {
                 sink(Event::SetHangAfter(value))?;
+            }
+            if command == "hbadness" {
+                sink(Event::SetHBadness(value))?;
+            }
+            if command == "vbadness" {
+                sink(Event::SetVBadness(value))?;
+            }
+            if command == "defaulthyphenchar" {
+                sink(Event::SetDefaultHyphenChar(
+                    (value >= 0).then_some(value as u8),
+                ))?;
+            }
+            if command == "defaultskewchar" {
+                sink(Event::SetDefaultSkewChar(
+                    (value >= 0).then_some(value as u8),
+                ))?;
             }
         }
         AssignmentTarget::Extra(ExtraParameter::Dimen(index)) => {
@@ -9032,6 +9551,33 @@ fn expand_the(
             } else {
                 Ok(Expansion::unprotected(tokens))
             }
+        }
+        Binding::Builtin(target) if target == "fontdimen" => {
+            let index = scan_integer(input, state, expansions, "fontdimen", position)?;
+            let index = u8::try_from(index)
+                .ok()
+                .filter(|index| *index >= 1)
+                .ok_or_else(|| Error::at("fontdimen index must be between 1 and 255", position))?;
+            let spec = parse_font_operand(input, state, expansions, "fontdimen", position)?;
+            let value = fontdimen_value(state, &spec, index, position)?;
+            Ok(Expansion::unprotected(literal_tokens(
+                &format_scaled(value),
+                position,
+            )))
+        }
+        Binding::Builtin(target) if target == "hyphenchar" => {
+            let spec = parse_font_operand(input, state, expansions, "hyphenchar", position)?;
+            let value = match state.hyphen_chars.get(&spec.name) {
+                Some(Some(value)) => i64::from(*value),
+                Some(None) => -1,
+                None => extra_integer_index("defaulthyphenchar")
+                    .map_or(45, |index| i64::from(state.extra_integers[index]))
+                    .clamp(-1, 255),
+            };
+            Ok(Expansion::unprotected(literal_tokens(
+                &value.to_string(),
+                position,
+            )))
         }
         Binding::Builtin(target) => {
             if target == "lastskip" {
@@ -9221,8 +9767,13 @@ fn expand_the(
                     position,
                 )))
             } else {
+                let value = if parameter == Parameter::Language {
+                    i64::from(state.language)
+                } else {
+                    read_integer_parameter(&state.settings, parameter)
+                };
                 Ok(Expansion::unprotected(literal_tokens(
-                    &read_integer_parameter(&state.settings, parameter).to_string(),
+                    &value.to_string(),
                     position,
                 )))
             }
@@ -10044,6 +10595,18 @@ fn scan_internal_dimension(
             Ok(Some(state.dimens[index as usize]))
         }
         Binding::Builtin(target) => {
+            if target == "fontdimen" {
+                input.pop_front();
+                let index = scan_integer(input, state, expansions, "fontdimen", position)?;
+                let index = u8::try_from(index)
+                    .ok()
+                    .filter(|index| *index >= 1)
+                    .ok_or_else(|| {
+                        Error::at("fontdimen index must be between 1 and 255", position)
+                    })?;
+                let spec = parse_font_operand(input, state, expansions, "fontdimen", position)?;
+                return Ok(Some(fontdimen_value(state, &spec, index, position)?));
+            }
             if target == "lastkern" {
                 input.pop_front();
                 return Ok(Some(match state.last_node() {
@@ -11215,6 +11778,7 @@ mod tests {
                 Event::Hyphenation
                 | Event::Indent(_)
                 | Event::Font(_)
+                | Event::Accent { .. }
                 | Event::Math(_)
                 | Event::BeginBox(_)
                 | Event::EndBox
@@ -11247,6 +11811,7 @@ mod tests {
                 | Event::SetHSize(_)
                 | Event::SetMag { .. }
                 | Event::SetParIndent(_)
+                | Event::SetOutputRoutine(_)
                 | Event::SetBaselineSkip(_)
                 | Event::SetOrderedBaselineSkip(_)
                 | Event::SetParSkip(_)
@@ -11268,6 +11833,14 @@ mod tests {
                 | Event::SetScriptSpace(_)
                 | Event::SetBoxMaxDepth(_)
                 | Event::SetSplitMaxDepth(_)
+                | Event::SetMaxDepth(_)
+                | Event::SetHBadness(_)
+                | Event::SetVBadness(_)
+                | Event::SetHFuzz(_)
+                | Event::SetVFuzz(_)
+                | Event::SetOverfullRule(_)
+                | Event::SetHOffset(_)
+                | Event::SetVOffset(_)
                 | Event::SetPrevdepth(_)
                 | Event::SetNullDelimiterSpace(_)
                 | Event::SetDelimiterShortfall(_)
@@ -11289,6 +11862,10 @@ mod tests {
                 | Event::SetPostDisplayPenalty(_)
                 | Event::SetDisplayWidowPenalty(_)
                 | Event::SetSkewChar(_)
+                | Event::SetHyphenChar(_)
+                | Event::SetDefaultHyphenChar(_)
+                | Event::SetDefaultSkewChar(_)
+                | Event::SetFontDimen { .. }
                 | Event::SetPretolerance(_)
                 | Event::SetTolerance(_)
                 | Event::SetEmergencyStretch(_)
@@ -11445,10 +12022,12 @@ mod tests {
                 Event::SetRightHyphenMin(4),
                 Event::SetLooseness(-2),
                 Event::HyphenationException(Box::new(HyphenationExceptionEvent {
+                    language: 0,
                     word: "associate".to_owned(),
                     points: vec![2, 4],
                 })),
                 Event::HyphenationException(Box::new(HyphenationExceptionEvent {
+                    language: 0,
                     word: "present".to_owned(),
                     points: Vec::new(),
                 })),
@@ -11484,7 +12063,7 @@ mod tests {
                 "\\finalhyphendemerits=1000000001",
                 "between 0 and 1000000000",
             ),
-            ("\\language=1", "only language 0"),
+            ("\\language=256", "between 0 and 255"),
             ("\\lefthyphenmin=64", "between 0 and 63"),
             ("\\righthyphenmin=-1", "between 0 and 63"),
             ("\\looseness=1000001", "between -1000000 and 1000000"),
@@ -13468,11 +14047,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             events,
-            [Event::HyphenationPatterns(Box::new(
-                HyphenationPatternsEvent {
+            [
+                Event::HyphenationPatterns(Box::new(HyphenationPatternsEvent {
+                    language: 0,
                     patterns: vec!["ab1c".to_owned()],
-                }
-            ))]
+                })),
+                Event::SetOutputRoutine(true),
+            ]
         );
 
         let error = expand_source("\\errmessage{stop here}").unwrap_err();

@@ -76,6 +76,20 @@ impl expand::LayoutQueryProvider for AccumulatorQueries {
         }))
     }
 
+    fn take_ready_inserts(&self) -> std::result::Result<Vec<(u8, rutex_core::BoxNode)>, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(Vec::new());
+        };
+        Ok(accumulator.borrow_mut().take_ready_inserts())
+    }
+
+    fn ready_insert_penalties(&self) -> std::result::Result<i32, String> {
+        let Some(accumulator) = self.accumulator.upgrade() else {
+            return Ok(0);
+        };
+        Ok(accumulator.borrow().take_ready_insert_penalties())
+    }
+
     fn tokens(&self, name: &str) -> std::result::Result<Option<Vec<lexer::Token>>, String> {
         let Some(accumulator) = self.accumulator.upgrade() else {
             return Ok(None);
